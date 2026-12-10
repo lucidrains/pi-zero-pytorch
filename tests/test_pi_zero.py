@@ -242,6 +242,23 @@ def test_evo_strat():
         params_to_optimize = None
     )
 
+def test_binned_value_targets_follow_the_value():
+    from pi_zero_pytorch.pi_zero import BinnedValueLayer
+
+    value_layer = BinnedValueLayer(dim = 4, min_value = -1., max_value = 0., num_bins = 5)
+
+    values = torch.tensor([-1., -0.75, -0.5, -0.25, 0.])
+
+    # each value is encoded around its own bin, softly and as a hard target
+
+    assert (value_layer.value_to_prob(values).argmax(dim = -1) == torch.arange(5)).all()
+    assert (value_layer.value_to_prob(values, hard = True).argmax(dim = -1) == torch.arange(5)).all()
+
+    # so the critic loss depends on the target
+
+    logits = torch.randn(5, 5)
+    assert not torch.allclose(value_layer.loss_fn(logits, values), value_layer.loss_fn(logits, torch.full((5,), -1.)))
+
 def test_soft_mask():
     from pi_zero_pytorch.pi_zero import create_soft_inpaint_mask
 
