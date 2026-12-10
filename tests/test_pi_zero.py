@@ -242,6 +242,58 @@ def test_evo_strat():
         params_to_optimize = None
     )
 
+def test_fpo_policy_loss_gradient_and_noised_actions():
+    # fpo: the actor sees the noised actions, and with an unchanged policy (ratio of 1) the policy loss
+    # has the gradient of the flow loss weighted by the advantages - lowering it where the advantage is positive
+
+    from copy import deepcopy
+    import torch.nn.functional as F
+
+    torch.manual_seed(0)
+
+    model = π0(dim = 32, depth = 2, dim_head = 8, heads = 4, dim_action_input = 4, dim_joint_state = 6, num_tokens = 64, predict_discretized_action_aux_loss = False)
+    old_actor = deepcopy(model)
+
+    images = torch.randn(2, 5, 32)
+    tokens = torch.randint(1, 64, (2, 8))
+    joint = torch.randn(2, 6)
+    actions = torch.randn(2, 6, 4)
+    advantages = torch.tensor([1., -1.])
+
+    flow_losses = []
+    seen_actions = []
+    forward = model.forward
+
+    def record_forward(*args, **kwargs):
+        seen_actions.append((kwargs['actions'].detach(), kwargs['times'].detach()))
+        return forward(*args, **kwargs)
+
+    def record_loss(pred, target, reduction = 'none'):
+        loss = F.huber_loss(pred, target, reduction = reduction)
+        flow_losses.append((loss, target.detach()))
+        return loss
+
+    model.forward = record_forward
+
+    loss = model.forward_for_policy_loss(images, tokens, joint, actions, old_actor = old_actor, advantages = advantages, num_monte_carlo = 1, fpo_loss_fn = record_loss)
+
+    (flow_loss, target_flow), _ = flow_losses
+    noised_actions, times = seen_actions[0]
+
+    noise = actions - target_flow
+    assert torch.allclose(noised_actions, noise.lerp(actions, times[:, None, None]), atol = 1e-6)
+
+    params = [p for p in model.parameters() if p.requires_grad]
+    normed_advantages = F.layer_norm(advantages, advantages.shape, eps = 1e-5)
+
+    policy_grads = torch.autograd.grad(loss, params, retain_graph = True, allow_unused = True)
+    expected_grads = torch.autograd.grad((normed_advantages[:, None, None] * flow_loss).sum(dim = -1).mean(), params, allow_unused = True)
+
+    for policy_grad, expected_grad in zip(policy_grads, expected_grads):
+        if policy_grad is None or expected_grad is None:
+            continue
+        assert torch.allclose(policy_grad, expected_grad, atol = 1e-6)
+
 def test_soft_mask():
     from pi_zero_pytorch.pi_zero import create_soft_inpaint_mask
 
