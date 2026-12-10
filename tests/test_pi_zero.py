@@ -242,6 +242,35 @@ def test_evo_strat():
         params_to_optimize = None
     )
 
+@param('pi05', (False, True))
+def test_cached_state_flow_matches_full_forward(pi05):
+    # sampling steps after the first reuse the cached state keys / values - they must attend like the full forward,
+    # including pi0's blockwise mask over registers | joint state | actions
+
+    torch.manual_seed(0)
+
+    model = π0(dim = 32, depth = 2, dim_head = 8, heads = 4, dim_action_input = 4, dim_joint_state = 6, num_tokens = 64, pi05 = pi05, predict_discretized_action_aux_loss = False)
+
+    with torch.no_grad():
+        for p in model.parameters():
+            p.add_(torch.randn_like(p) * 0.05)
+
+    model.eval()
+
+    images = torch.randn(2, 5, 32)
+    tokens = torch.randint(1, 64, (2, 8))
+    joint = torch.randn(2, 6)
+    actions = torch.randn(2, 6, 4)
+    times = torch.full((2,), 0.6)
+
+    with torch.no_grad():
+        _, cache = model(images, tokens, joint, actions, times = torch.zeros(2), return_actions_flow = True, return_state_keys_values = True)
+
+        full = model(images, tokens, joint, actions, times = times, return_actions_flow = True)
+        cached, _ = model(images, tokens, joint, actions, times = times, return_actions_flow = True, cached_state_keys_values = cache, return_state_keys_values = True)
+
+    assert torch.allclose(full, cached, atol = 1e-5)
+
 def test_soft_mask():
     from pi_zero_pytorch.pi_zero import create_soft_inpaint_mask
 
