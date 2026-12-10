@@ -282,6 +282,52 @@ def test_self_contained_rtc_guidance():
 
     assert flow_with_guidance.shape == actions.shape
 
+def test_rtc_guidance_in_sampling_goes_through_the_network():
+    # the rtc guidance vjp (Y - A1)^T diag(W) dA1/dA_tau must differentiate through the flow network,
+    # not only through A1 = A_tau + (1 - tau) * flow
+
+    import pi_zero_pytorch.pi_zero as pi_zero_module
+
+    torch.manual_seed(0)
+
+    model = π0(dim = 32, depth = 2, dim_head = 8, heads = 4, dim_action_input = 4, dim_joint_state = 6, num_tokens = 64, pi05 = True, sample_soft_mask_lens = (2, 1, 3), odeint_kwargs = dict(method = 'euler'))
+
+    with torch.no_grad():
+        for p in model.parameters():
+            p.add_(torch.randn_like(p) * 0.05)
+
+    images = torch.randn(2, 5, 32)
+    tokens = torch.randint(1, 64, (2, 8))
+    joint = torch.randn(2, 6)
+    frozen = torch.ones(2, 2, 4)
+
+    seen = []
+    guidance_forward = pi_zero_module.RTCGuidance.forward
+
+    def record(self, noise_actions, pred_actions, frozen_actions, times, soft_mask, eps = 1e-4):
+        guidance = guidance_forward(self, noise_actions, pred_actions, frozen_actions, times, soft_mask, eps)
+        seen.append((noise_actions.detach().clone(), frozen_actions, times, soft_mask, guidance.detach()))
+        return guidance
+
+    pi_zero_module.RTCGuidance.forward = record
+
+    try:
+        model.sample_actions(images, tokens, joint, trajectory_length = 6, steps = 4, frozen_actions = frozen, show_pbar = False)
+    finally:
+        pi_zero_module.RTCGuidance.forward = guidance_forward
+
+    noised, frozen_padded, times, soft_mask, guidance = seen[1]
+
+    # the vjp through a fresh forward of the network
+
+    noised = noised.clone().requires_grad_()
+    batch_times = torch.full((2,), float(times))
+    flow = model(images, tokens, joint, noised, times = batch_times, return_actions_flow = True)
+    pred_actions = noised + flow * (1. - batch_times[:, None, None])
+    expected = guidance_forward(model.rtc_guidance, noised, pred_actions, frozen_padded, batch_times[:1], soft_mask)
+
+    assert torch.allclose(guidance, expected, atol = 1e-5)
+
 @param('critic_use_discrete_bins', (False, True))
 @param('value_clip', (False, True))
 def test_value(
