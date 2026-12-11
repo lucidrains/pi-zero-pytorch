@@ -26,6 +26,7 @@ classifiers=[
 
 dependencies = [
     "accelerate>=1.6.0",
+    "adam-atan2-pytorch",
     "assoc-scan>=0.0.2",
     "beartype",
     "bidirectional-cross-attention",

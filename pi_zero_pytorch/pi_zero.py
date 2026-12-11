@@ -83,6 +83,7 @@ from torch_einops_utils.shape import (
 from pi_zero_pytorch.attend import (
     StopGradMask,
     attend,
+    create_pizero_dense_attn_mask,
     create_pizero_flex_attn_fn,
     flex_attention,
     max_neg_value,
@@ -641,9 +642,9 @@ class BinnedValueLayer(Module):
     ) -> Tensor: # float[... bins]
         requires_grad = value.requires_grad
 
-        distance = einx.subtract('..., bins -> ... bins', value, self.bins)
+        distance = einx.subtract('..., bins -> ... bins', value, self.bins).abs()
 
-        prob = (-distance / temperature).softmax(dim = -1)
+        prob = (-distance / temperature).softmax(dim = -1) # closer bins get more mass - a signed difference would give softmax(bins / temperature) for any value
 
         if not hard:
             return prob
@@ -786,6 +787,7 @@ class JointAttention(Module):
         memories: tuple[Tensor, Tensor] | None = None,
         rotary_emb = None,
         mask: Tensor | None = None, # bool[b n]
+        ar_mask: Tensor | None = None, # int[b n]
         return_keys_values = False,
         flex_attn_fn: Callable | None = None,
         knowledge_insulate = False
@@ -845,7 +847,17 @@ class JointAttention(Module):
 
             grad_mask_k = grad_mask_v = StopGradMask(rows = row_stop, cols = col_stop)
 
-        attn_mask = rearrange(mask, 'b n -> b 1 1 n') if exists(mask) else None
+        if exists(ar_mask):
+            state_len, action_len = size(mk, '... [n] d'), size(aq, '... [n] d')
+            attn_mask = create_pizero_dense_attn_mask(
+                seq_len = state_len + action_len,
+                prefix_len = state_len,
+                mask = mask,
+                ar_mask = ar_mask,
+                device = aq.device
+            )[..., -action_len:, :]
+        else:
+            attn_mask = rearrange(mask, 'b n -> b 1 1 n') if exists(mask) else None
 
         out = attend(
             q,
@@ -1773,8 +1785,9 @@ class PiZero(Module):
             # handle probabilistic
 
             if cache_kv:
-                cached_state_kv = new_cached_state_kv
-                null_cached_state_kv = new_null_cached_state_kv
+                # the cached state does not depend on the noised actions, so the rtc guidance vjp does not need its graph
+                cached_state_kv = tree_map_tensor(new_cached_state_kv, lambda t: t.detach())
+                null_cached_state_kv = tree_map_tensor(new_null_cached_state_kv, lambda t: t.detach())
 
             pbar.update(1)
 
@@ -1833,7 +1846,6 @@ class PiZero(Module):
 
         return out, values
 
-    @torch.no_grad()
     def forward_with_reward_cfg(
         self,
         *args,
@@ -2457,22 +2469,22 @@ class PiZero(Module):
 
         ar_mask = torch.zeros_like(mask, dtype = torch.int)
 
-        if not inferencing:
-            num_registers = size(self.action_register_tokens, '... [n] d')
-            num_joint_state = size(joint_state_tokens, '... [n] da')
-            num_internal_state = size(internal_state_tokens, '... [n] da')
+        # built when sampling from the cache too, so the cached steps attend like a full forward
+        num_registers = size(self.action_register_tokens, '... [n] d')
+        num_joint_state = size(joint_state_tokens, '... [n] da')
+        num_internal_state = size(internal_state_tokens, '... [n] da')
 
-            # pi0: segment 1 is joint_state, segment 2 is first action token
-            # pi0.5: segment 1 starts at beginning of suffix (registers + actions)
+        # pi0: segment 1 is joint_state, segment 2 is first action token
+        # pi0.5: segment 1 starts at beginning of suffix (registers + actions)
 
-            segment_starts = (prefix_len,) if self.pi05 else (
-                prefix_len + num_registers,
-                prefix_len + num_registers + num_joint_state + num_internal_state
-            )
+        segment_starts = (prefix_len,) if self.pi05 else (
+            prefix_len + num_registers,
+            prefix_len + num_registers + num_joint_state + num_internal_state
+        )
 
-            for pos in segment_starts:
-                if pos < size(ar_mask, '... [n]'):
-                    ar_mask[:, pos] = 1
+        for pos in segment_starts:
+            if pos < size(ar_mask, '... [n]'):
+                ar_mask[:, pos] = 1
 
         # rotary embeddings
 
@@ -2629,7 +2641,8 @@ class PiZero(Module):
                     action_tokens,
                     cached_state_keys_values = next(cached_state_key_values_iter),
                     rotary_emb = rotary_emb,
-                    mask = mask
+                    mask = mask,
+                    ar_mask = ar_mask
                 )
 
                 if exists(gate):

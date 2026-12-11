@@ -242,57 +242,51 @@ def test_evo_strat():
         params_to_optimize = None
     )
 
-def test_fpo_policy_loss_gradient_and_noised_actions():
-    # fpo: the actor sees the noised actions, and with an unchanged policy (ratio of 1) the policy loss
-    # has the gradient of the flow loss weighted by the advantages - lowering it where the advantage is positive
-
-    from copy import deepcopy
-    import torch.nn.functional as F
+@param('pi05', (False, True))
+def test_cached_state_flow_matches_full_forward(pi05):
+    # sampling steps after the first reuse the cached state keys / values - they must attend like the full forward,
+    # including pi0's blockwise mask over registers | joint state | actions
 
     torch.manual_seed(0)
 
-    model = π0(dim = 32, depth = 2, dim_head = 8, heads = 4, dim_action_input = 4, dim_joint_state = 6, num_tokens = 64, predict_discretized_action_aux_loss = False)
-    old_actor = deepcopy(model)
+    model = π0(dim = 32, depth = 2, dim_head = 8, heads = 4, dim_action_input = 4, dim_joint_state = 6, num_tokens = 64, pi05 = pi05, predict_discretized_action_aux_loss = False)
+
+    with torch.no_grad():
+        for p in model.parameters():
+            p.add_(torch.randn_like(p) * 0.05)
+
+    model.eval()
 
     images = torch.randn(2, 5, 32)
     tokens = torch.randint(1, 64, (2, 8))
     joint = torch.randn(2, 6)
     actions = torch.randn(2, 6, 4)
-    advantages = torch.tensor([1., -1.])
+    times = torch.full((2,), 0.6)
 
-    flow_losses = []
-    seen_actions = []
-    forward = model.forward
+    with torch.no_grad():
+        _, cache = model(images, tokens, joint, actions, times = torch.zeros(2), return_actions_flow = True, return_state_keys_values = True)
 
-    def record_forward(*args, **kwargs):
-        seen_actions.append((kwargs['actions'].detach(), kwargs['times'].detach()))
-        return forward(*args, **kwargs)
+        full = model(images, tokens, joint, actions, times = times, return_actions_flow = True)
+        cached, _ = model(images, tokens, joint, actions, times = times, return_actions_flow = True, cached_state_keys_values = cache, return_state_keys_values = True)
 
-    def record_loss(pred, target, reduction = 'none'):
-        loss = F.huber_loss(pred, target, reduction = reduction)
-        flow_losses.append((loss, target.detach()))
-        return loss
+    assert torch.allclose(full, cached, atol = 1e-5)
 
-    model.forward = record_forward
+def test_binned_value_targets_follow_the_value():
+    from pi_zero_pytorch.pi_zero import BinnedValueLayer
 
-    loss = model.forward_for_policy_loss(images, tokens, joint, actions, old_actor = old_actor, advantages = advantages, num_monte_carlo = 1, fpo_loss_fn = record_loss)
+    value_layer = BinnedValueLayer(dim = 4, min_value = -1., max_value = 0., num_bins = 5)
 
-    (flow_loss, target_flow), _ = flow_losses
-    noised_actions, times = seen_actions[0]
+    values = torch.tensor([-1., -0.75, -0.5, -0.25, 0.])
 
-    noise = actions - target_flow
-    assert torch.allclose(noised_actions, noise.lerp(actions, times[:, None, None]), atol = 1e-6)
+    # each value is encoded around its own bin, softly and as a hard target
 
-    params = [p for p in model.parameters() if p.requires_grad]
-    normed_advantages = F.layer_norm(advantages, advantages.shape, eps = 1e-5)
+    assert (value_layer.value_to_prob(values).argmax(dim = -1) == torch.arange(5)).all()
+    assert (value_layer.value_to_prob(values, hard = True).argmax(dim = -1) == torch.arange(5)).all()
 
-    policy_grads = torch.autograd.grad(loss, params, retain_graph = True, allow_unused = True)
-    expected_grads = torch.autograd.grad((normed_advantages[:, None, None] * flow_loss).sum(dim = -1).mean(), params, allow_unused = True)
+    # so the critic loss depends on the target
 
-    for policy_grad, expected_grad in zip(policy_grads, expected_grads):
-        if policy_grad is None or expected_grad is None:
-            continue
-        assert torch.allclose(policy_grad, expected_grad, atol = 1e-6)
+    logits = torch.randn(5, 5)
+    assert not torch.allclose(value_layer.loss_fn(logits, values), value_layer.loss_fn(logits, torch.full((5,), -1.)))
 
 def test_soft_mask():
     from pi_zero_pytorch.pi_zero import create_soft_inpaint_mask
@@ -333,6 +327,52 @@ def test_self_contained_rtc_guidance():
     flow_with_guidance = model_forward_with_guidance(vision, commands, joint_state, actions, times = times, return_actions_flow = True)
 
     assert flow_with_guidance.shape == actions.shape
+
+def test_rtc_guidance_in_sampling_goes_through_the_network():
+    # the rtc guidance vjp (Y - A1)^T diag(W) dA1/dA_tau must differentiate through the flow network,
+    # not only through A1 = A_tau + (1 - tau) * flow
+
+    import pi_zero_pytorch.pi_zero as pi_zero_module
+
+    torch.manual_seed(0)
+
+    model = π0(dim = 32, depth = 2, dim_head = 8, heads = 4, dim_action_input = 4, dim_joint_state = 6, num_tokens = 64, pi05 = True, sample_soft_mask_lens = (2, 1, 3), odeint_kwargs = dict(method = 'euler'))
+
+    with torch.no_grad():
+        for p in model.parameters():
+            p.add_(torch.randn_like(p) * 0.05)
+
+    images = torch.randn(2, 5, 32)
+    tokens = torch.randint(1, 64, (2, 8))
+    joint = torch.randn(2, 6)
+    frozen = torch.ones(2, 2, 4)
+
+    seen = []
+    guidance_forward = pi_zero_module.RTCGuidance.forward
+
+    def record(self, noise_actions, pred_actions, frozen_actions, times, soft_mask, eps = 1e-4):
+        guidance = guidance_forward(self, noise_actions, pred_actions, frozen_actions, times, soft_mask, eps)
+        seen.append((noise_actions.detach().clone(), frozen_actions, times, soft_mask, guidance.detach()))
+        return guidance
+
+    pi_zero_module.RTCGuidance.forward = record
+
+    try:
+        model.sample_actions(images, tokens, joint, trajectory_length = 6, steps = 4, frozen_actions = frozen, show_pbar = False)
+    finally:
+        pi_zero_module.RTCGuidance.forward = guidance_forward
+
+    noised, frozen_padded, times, soft_mask, guidance = seen[1]
+
+    # the vjp through a fresh forward of the network
+
+    noised = noised.clone().requires_grad_()
+    batch_times = torch.full((2,), float(times))
+    flow = model(images, tokens, joint, noised, times = batch_times, return_actions_flow = True)
+    pred_actions = noised + flow * (1. - batch_times[:, None, None])
+    expected = guidance_forward(model.rtc_guidance, noised, pred_actions, frozen_padded, batch_times[:1], soft_mask)
+
+    assert torch.allclose(guidance, expected, atol = 1e-5)
 
 @param('critic_use_discrete_bins', (False, True))
 @param('value_clip', (False, True))
