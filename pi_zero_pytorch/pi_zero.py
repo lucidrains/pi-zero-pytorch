@@ -81,9 +81,6 @@ from torch_einops_utils.shape import (
 )
 
 from pi_zero_pytorch.attend import (
-    StopGradMask,
-    attend,
-    create_pizero_dense_attn_mask,
     create_pizero_flex_attn_fn,
     flex_attention,
     max_neg_value,
@@ -640,36 +637,33 @@ class BinnedValueLayer(Module):
         temperature = 0.1,
         hard = False
     ) -> Tensor: # float[... bins]
-        requires_grad = value.requires_grad
-
         distance = einx.subtract('..., bins -> ... bins', value, self.bins).abs()
 
-        prob = (-distance / temperature).softmax(dim = -1) # closer bins get more mass - a signed difference would give softmax(bins / temperature) for any value
+        if hard and not value.requires_grad:
+            return F.one_hot(distance.argmin(dim = -1), num_classes = self.num_bins).float()
+
+        prob = (-distance / temperature).softmax(dim = -1)
 
         if not hard:
             return prob
 
-        # straight through one hot if hard
+        one_hot = F.one_hot(distance.argmin(dim = -1), num_classes = self.num_bins).float()
 
-        one_hot = F.one_hot(prob.argmax(dim = -1), num_classes = self.num_bins).float()
-
-        if not requires_grad:
-            return one_hot
-
-        return one_hot + prob - prob.detach()
+        return straight_through(prob, one_hot)
 
     def loss_fn(
         self,
         pred,
         target,
         reduction = 'none',
-        hard_discretized_target = True
+        hard_discretized_target: bool | None = None
     ):
         if pred.ndim == 1:
             pred = log(self.value_to_prob(pred))
 
         if target.ndim == 1:
-            target = self.value_to_prob(target, hard = self.hard_discrete_targets)
+            hard = default(hard_discretized_target, self.hard_discrete_targets)
+            target = self.value_to_prob(target, hard = hard)
 
         return F.cross_entropy(pred, target, reduction = reduction)
 
@@ -833,40 +827,13 @@ class JointAttention(Module):
 
         # attention
 
-        grad_mask_k = grad_mask_v = None
-
-        if knowledge_insulate:
-            seq_len = size(q, '... [n] d')
-            state_len = size(mk, '... [n] d')
-
-            # stop gradients from every action query into the cached state keys / values
-
-            row_stop = torch.ones(seq_len, dtype = torch.bool, device = q.device)
-            col_stop = torch.zeros(seq_len, dtype = torch.bool, device = q.device)
-            col_stop[:state_len] = True
-
-            grad_mask_k = grad_mask_v = StopGradMask(rows = row_stop, cols = col_stop)
-
-        if exists(ar_mask):
-            state_len, action_len = size(mk, '... [n] d'), size(aq, '... [n] d')
-            attn_mask = create_pizero_dense_attn_mask(
-                seq_len = state_len + action_len,
-                prefix_len = state_len,
-                mask = mask,
-                ar_mask = ar_mask,
-                device = aq.device
-            )[..., -action_len:, :]
-        else:
-            attn_mask = rearrange(mask, 'b n -> b 1 1 n') if exists(mask) else None
-
-        out = attend(
-            q,
-            k,
-            v,
+        out = pizero_attend(
+            q, k, v,
             scale = self.scale,
-            mask = attn_mask,
-            grad_mask_k = grad_mask_k,
-            grad_mask_v = grad_mask_v,
+            prefix_len = size(mk, '... [n] d'),
+            mask = mask,
+            ar_mask = ar_mask,
+            knowledge_insulate = knowledge_insulate,
             flex_attn_fn = flex_attn_fn
         )
 
@@ -1688,10 +1655,6 @@ class PiZero(Module):
 
         pbar = tqdm.tqdm(desc = 'sampling action trajectory', disable = not show_pbar, total = steps)
 
-        # accumulate for flow policy optimization
-
-        critic_values = []
-
         # validate frozen actions for real-time action chunking, if any
 
         inpaint_actions = exists(frozen_actions)
@@ -1709,7 +1672,7 @@ class PiZero(Module):
             assert soft_mask_inpainter.trajectory_length == trajectory_length
             frozen_actions_for_inpaint = soft_mask_inpainter.pad_frozen(frozen_actions)
 
-            use_rtc_guidance = exists(self.rtc_guidance)
+            use_rtc_guidance = exists(self.rtc_guidance) and not self.train_time_rtc
 
         # ode step function
 
@@ -1738,10 +1701,10 @@ class PiZero(Module):
                 else:
                     denoised_actions = soft_mask_inpainter(frozen_actions_for_inpaint, denoised_actions)
 
-                    if exists(self.rtc_guidance):
+                    if use_rtc_guidance:
                         # the denoised actions must have grad enabled to calculate the vjp
 
-                        denoised_actions.requires_grad_()
+                        denoised_actions = denoised_actions.detach().requires_grad_()
 
             input_args = (
                 images,
@@ -1763,40 +1726,29 @@ class PiZero(Module):
                 keep_parallel_frac = keep_parallel_frac
             )
 
-            output, (new_cached_state_kv, new_null_cached_state_kv) = self.forward_with_reward_cfg(*input_args, **input_kwargs)
-
-            flow = output
+            flow, (new_cached_state_kv, new_null_cached_state_kv) = self.forward_with_reward_cfg(*input_args, **input_kwargs)
 
             # in the follow up improved real time chunking guidance paper, they propose modifying the flow using a technique from some previous inpainting research
             # it involves calculating the jacobian of the error between the frozen action and predicted action (of the frozen section), iiuc
 
-            guidance_term = 0.
-
-            if inpaint_actions and exists(self.rtc_guidance):
+            if use_rtc_guidance:
                 assert self.model_predict_output == 'flow' # handle this eventually
 
                 padded_timestep = pad_right_ndim(timestep, flow.ndim - 1)
-
                 pred_actions = denoised_actions + flow * (1. - padded_timestep)
 
-                if not self.train_time_rtc:
-                    guidance_term = self.rtc_guidance(denoised_actions, pred_actions, frozen_actions_for_inpaint, timestep, soft_mask_inpainter.soft_mask)
-
-            # handle probabilistic
+                flow = flow + self.rtc_guidance(denoised_actions, pred_actions, frozen_actions_for_inpaint, timestep, soft_mask_inpainter.soft_mask)
 
             if cache_kv:
-                # the cached state does not depend on the noised actions, so the rtc guidance vjp does not need its graph
-                cached_state_kv = tree_map_tensor(new_cached_state_kv, lambda t: t.detach())
-                null_cached_state_kv = tree_map_tensor(new_null_cached_state_kv, lambda t: t.detach())
+                cached_state_kv, null_cached_state_kv = tree_map_tensor((new_cached_state_kv, new_null_cached_state_kv), Tensor.detach)
 
             pbar.update(1)
 
-            return flow + guidance_term
+            return flow.detach()
 
-        # maybe wrap ode_fn with no grad if not needed, but will be needed for RTC Guidance
+        # rtc guidance needs autograd for the vjp, even if caller wrapped sampling in no_grad
 
-        if not use_rtc_guidance:
-            ode_fn = torch.no_grad()(ode_fn)
+        ode_fn = (torch.enable_grad() if use_rtc_guidance else torch.no_grad())(ode_fn)
 
         # start with random gaussian noise - y0
 
@@ -2049,8 +2001,6 @@ class PiZero(Module):
         noise = torch.randn_like(repeated_actions)
         times = torch.rand((repeated_batch,), device = self.device)
 
-        # forward does not noise the actions when returning the flow, so noise them here, as in training
-
         noised_actions = noise.lerp(repeated_actions, rearrange(times, 'b -> b 1 1'))
 
         actor_inputs.update(actions = noised_actions, times = times)
@@ -2072,13 +2022,10 @@ class PiZero(Module):
         flow_loss = fpo_loss_fn(pred_flow, target_flow, reduction = 'none')
         old_flow_loss = fpo_loss_fn(old_pred_flow, target_flow, reduction = 'none')
 
-        # the flow matching loss stands in for the negative log likelihood, so the fpo log ratio is old loss - new loss
+        # flow loss stands in for nll, so log ratio is old - new
 
-        loss_diff = (old_flow_loss.detach() - flow_loss)
-
-        loss_diff_clamped = loss_diff.clamp_max(loss_clamp_value).detach()
-
-        loss_diff = straight_through(loss_diff, loss_diff_clamped)
+        loss_diff = old_flow_loss.detach() - flow_loss
+        loss_diff = straight_through(loss_diff, loss_diff.clamp_max(loss_clamp_value))
 
         # ppo, spo, or both (asymmetric spo)
 
@@ -2469,7 +2416,6 @@ class PiZero(Module):
 
         ar_mask = torch.zeros_like(mask, dtype = torch.int)
 
-        # built when sampling from the cache too, so the cached steps attend like a full forward
         num_registers = size(self.action_register_tokens, '... [n] d')
         num_joint_state = size(joint_state_tokens, '... [n] da')
         num_internal_state = size(internal_state_tokens, '... [n] da')
@@ -2525,6 +2471,7 @@ class PiZero(Module):
                 mask = mask,
                 prefix_bidirectional_length = multimodal_prefix_bidirectional_length,
                 discretized_action_length = discretized_action_length,
+                ar_mask = ar_mask,
                 device = state_tokens.device
             )
 

@@ -52,6 +52,7 @@ def create_knowledge_insulation_grad_mask(
     seq_len: int,
     start: int,
     end: int,
+    q_offset = 0,
     device = None
 ) -> StopGradMask:
     rows = torch.ones(seq_len, dtype = torch.bool, device = device)
@@ -60,7 +61,7 @@ def create_knowledge_insulation_grad_mask(
     cols = torch.zeros(seq_len, dtype = torch.bool, device = device)
     cols[start:end] = True
 
-    return StopGradMask(rows = rows, cols = cols)
+    return StopGradMask(rows = rows[q_offset:], cols = cols)
 
 def _apply_grad_mask(x, mask):
     if not exists(mask):
@@ -557,23 +558,19 @@ def attend(
 
 def create_pizero_attn_mask(
     prefix_causal_length,
-    mask: Tensor, # bool[b n]
+    mask: Tensor | None = None, # bool[b n]
     prefix_bidirectional_length = 0,
-    discretized_action_length = 0
+    discretized_action_length = 0,
+    ar_mask: Tensor | None = None # int[b n] | bool[b n]
 ):
     # causal, bidirectional prefix and actions
 
     fast_start = prefix_causal_length - discretized_action_length
+    seg = ar_mask.cumsum(dim = -1) if exists(ar_mask) else None
 
     def mask_fn(batch_index, head_index, query_index, key_index):
-        key_mask = mask[batch_index, key_index]                        # variable length states
-        causal_mask = query_index >= key_index                         # causal
-        is_prefix = key_index < prefix_bidirectional_length            # bidirectional prefix (vision, etc)
-
-        bidirectional_action_mask = (                                  # bidirectional action mask
-            (key_index >= prefix_causal_length) &
-            (query_index >= prefix_causal_length)
-        )
+        causal_mask = query_index >= key_index
+        is_prefix = (query_index < prefix_bidirectional_length) & (key_index < prefix_bidirectional_length)
 
         action_ignore_fast = (
             (query_index >= prefix_causal_length) &
@@ -581,7 +578,20 @@ def create_pizero_attn_mask(
             (key_index < prefix_causal_length)
         )
 
-        return key_mask & (is_prefix | (causal_mask & ~action_ignore_fast) | bidirectional_action_mask)
+        if exists(seg):
+            q_seg = seg[batch_index, query_index]
+            k_seg = seg[batch_index, key_index]
+            allow = (k_seg <= q_seg) & ((q_seg > 0) | causal_mask | is_prefix)
+        else:
+            bidirectional_action = (query_index >= prefix_causal_length) & (key_index >= prefix_causal_length)
+            allow = is_prefix | causal_mask | bidirectional_action
+
+        allow = allow & ~action_ignore_fast
+
+        if exists(mask):
+            allow = allow & mask[batch_index, key_index]
+
+        return allow
 
     return mask_fn
 
@@ -590,36 +600,31 @@ def create_pizero_dense_attn_mask(
     seq_len: int,
     prefix_len: int,
     mask: Tensor | None = None,       # bool[b n]
-    ar_mask: Tensor | None = None,    # bool[b n]
+    ar_mask: Tensor | None = None,    # int[b n] | bool[b n]
     prefix_bidirectional_length = 0,
     discretized_action_length = 0,
+    q_offset = 0,
     device = None
 ):
     # dense version of create_pizero_attn_mask, true = attend
 
-    device = default(device, mask.device if exists(mask) else None)
+    ref = default(mask, ar_mask)
+    device = default(device, ref.device if exists(ref) else None)
+    batch = size(ref, '[b] n') if exists(ref) else 1
 
-    causal_mask = torch.ones((seq_len, seq_len), dtype = torch.bool, device = device).triu(1)
+    b_idx = rearrange(torch.arange(batch, device = device), 'b -> b 1 1 1')
+    q_idx = rearrange(torch.arange(q_offset, seq_len, device = device), 'i -> 1 1 i 1')
+    k_idx = rearrange(torch.arange(seq_len, device = device), 'j -> 1 1 1 j')
 
-    if prefix_bidirectional_length > 0:
-        causal_mask[:prefix_bidirectional_length, :prefix_bidirectional_length] = False
+    mask_fn = create_pizero_attn_mask(
+        prefix_len,
+        mask = mask,
+        prefix_bidirectional_length = prefix_bidirectional_length,
+        discretized_action_length = discretized_action_length,
+        ar_mask = ar_mask
+    )
 
-    if exists(ar_mask):
-        cumsum = ar_mask.cumsum(dim = -1)
-        q_seg, k_seg = cumsum.unsqueeze(-1), cumsum.unsqueeze(-2)
-
-        causal_mask = (k_seg > q_seg) | (causal_mask & (q_seg == 0) & (k_seg == 0))
-        causal_mask = rearrange(causal_mask, 'b i j -> b 1 i j')
-    else:
-        causal_mask = rearrange(causal_mask, 'i j -> 1 1 i j')
-
-    if exists(mask):
-        causal_mask = causal_mask | rearrange(~mask, 'b j -> b 1 1 j')
-
-    if discretized_action_length > 0:
-        causal_mask[..., prefix_len:, (prefix_len - discretized_action_length):prefix_len] = True
-
-    return ~causal_mask
+    return mask_fn(b_idx, 0, q_idx, k_idx)
 
 
 def create_pizero_flex_attn_fn(
@@ -629,6 +634,7 @@ def create_pizero_flex_attn_fn(
     mask: Tensor, # bool[b n]
     prefix_bidirectional_length = 0,
     discretized_action_length = 0,
+    ar_mask: Tensor | None = None, # int[b n] | bool[b n]
     device = None
 ):
     assert exists(flex_attention) and exists(create_block_mask), 'flex attention is not available'
@@ -638,7 +644,8 @@ def create_pizero_flex_attn_fn(
             prefix_len,
             mask = mask,
             prefix_bidirectional_length = prefix_bidirectional_length,
-            discretized_action_length = discretized_action_length
+            discretized_action_length = discretized_action_length,
+            ar_mask = ar_mask
         ),
         B = batch,
         H = None,
@@ -660,20 +667,25 @@ def pizero_attend(
     prefix_len: int,
     mask: Tensor | None = None,       # bool[b n]
     mem_read_len = 0,
-    ar_mask: Tensor | None = None,    # bool[b n]
+    ar_mask: Tensor | None = None,    # int[b n] | bool[b n]
     prefix_bidirectional_length = 0,
     discretized_action_length = 0,
     knowledge_insulate = False,
     flex_attn_fn: Callable | None = None
 ) -> Tensor:
 
+    q_len = size(q, '... [n] d')
+    kv_len = size(k, '... [n] d')
+    q_offset = kv_len - q_len
+
     grad_mask = None
 
     if knowledge_insulate and prefix_len > mem_read_len:
         grad_mask = create_knowledge_insulation_grad_mask(
-            seq_len = size(q, '... [n] d'),
+            seq_len = kv_len,
             start = mem_read_len,
             end = prefix_len,
+            q_offset = q_offset,
             device = q.device
         )
 
@@ -681,12 +693,13 @@ def pizero_attend(
 
     if not exists(flex_attn_fn) or exists(grad_mask):
         attn_mask = create_pizero_dense_attn_mask(
-            seq_len = size(q, '... [n] d'),
+            seq_len = kv_len,
             prefix_len = prefix_len,
             mask = mask,
             ar_mask = ar_mask,
             prefix_bidirectional_length = prefix_bidirectional_length,
             discretized_action_length = discretized_action_length,
+            q_offset = q_offset,
             device = q.device
         )
 

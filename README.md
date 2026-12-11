@@ -18,6 +18,8 @@ Update: The [official repository](https://github.com/Physical-Intelligence/openp
 
 - [Pranoy](https://github.com/pranoyr) for various bug fixes!
 
+- [Felix Wang](https://github.com/FelixW1020) for bug fixes!
+
 - You? maybe a phd student who wants to contribute to the latest SOTA architecture?
 
 ### Install

@@ -11,9 +11,11 @@ from torch_einops_utils.shape import size
 from pi_zero_pytorch.attend import (
     StopGradMask,
     attend,
+    create_pizero_attn_mask,
     create_pizero_dense_attn_mask,
     create_pizero_flex_attn_fn,
-    max_neg_value
+    max_neg_value,
+    pizero_attend
 )
 
 device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
@@ -244,12 +246,18 @@ def test_evo_strat():
 
 @param('pi05', (False, True))
 def test_cached_state_flow_matches_full_forward(pi05):
-    # sampling steps after the first reuse the cached state keys / values - they must attend like the full forward,
-    # including pi0's blockwise mask over registers | joint state | actions
-
     torch.manual_seed(0)
 
-    model = π0(dim = 32, depth = 2, dim_head = 8, heads = 4, dim_action_input = 4, dim_joint_state = 6, num_tokens = 64, pi05 = pi05, predict_discretized_action_aux_loss = False)
+    model = π0(
+        dim = 32,
+        depth = 2,
+        dim_head = 8,
+        heads = 4,
+        dim_action_input = 4,
+        dim_joint_state = 6,
+        num_tokens = 64,
+        pi05 = pi05
+    )
 
     with torch.no_grad():
         for p in model.parameters():
@@ -271,6 +279,77 @@ def test_cached_state_flow_matches_full_forward(pi05):
 
     assert torch.allclose(full, cached, atol = 1e-5)
 
+def test_pizero_attn_mask_and_cached_knowledge_insulation():
+    batch, seq_len, prefix_len, heads, dim = 2, 12, 6, 2, 8
+
+    mask = torch.ones(batch, seq_len, dtype = torch.bool)
+    mask[1, 3] = False
+
+    ar_mask = torch.zeros(batch, seq_len, dtype = torch.int)
+    ar_mask[:, (prefix_len + 1, prefix_len + 3)] = 1
+
+    # flex mask_fn matches dense mask with and without blockwise ar_mask segments
+
+    b_idx = rearrange(torch.arange(batch), 'b -> b 1 1 1')
+    q_idx = rearrange(torch.arange(seq_len), 'i -> 1 1 i 1')
+    k_idx = rearrange(torch.arange(seq_len), 'j -> 1 1 1 j')
+
+    for maybe_ar_mask in (None, ar_mask):
+        dense = create_pizero_dense_attn_mask(
+            seq_len,
+            prefix_len,
+            mask = mask,
+            ar_mask = maybe_ar_mask,
+            prefix_bidirectional_length = 2,
+            discretized_action_length = 2
+        )
+
+        mask_fn = create_pizero_attn_mask(
+            prefix_len,
+            mask = mask,
+            prefix_bidirectional_length = 2,
+            discretized_action_length = 2,
+            ar_mask = maybe_ar_mask
+        )
+
+        assert torch.equal(mask_fn(b_idx, 0, q_idx, k_idx), dense)
+
+        cached_dense = create_pizero_dense_attn_mask(
+            seq_len,
+            prefix_len,
+            mask = mask,
+            ar_mask = maybe_ar_mask,
+            prefix_bidirectional_length = 2,
+            discretized_action_length = 2,
+            q_offset = prefix_len
+        )
+
+        assert torch.equal(cached_dense, dense[..., prefix_len:, :])
+
+    assert create_pizero_dense_attn_mask(seq_len, prefix_len).shape == (1, 1, seq_len, seq_len)
+
+    # cached pizero_attend with knowledge_insulate stops grads into cached prefix k/v
+
+    action_len = seq_len - prefix_len
+    q = torch.randn(batch, heads, action_len, dim, requires_grad = True)
+    k = torch.randn(batch, heads, seq_len, dim, requires_grad = True)
+    v = torch.randn(batch, heads, seq_len, dim, requires_grad = True)
+
+    out = pizero_attend(
+        q, k, v,
+        scale = dim ** -0.5,
+        prefix_len = prefix_len,
+        mask = mask,
+        ar_mask = ar_mask,
+        knowledge_insulate = True
+    )
+    out.square().sum().backward()
+
+    assert k.grad[:, :, :prefix_len].abs().max() == 0
+    assert v.grad[:, :, :prefix_len].abs().max() == 0
+    assert k.grad[:, :, prefix_len:].abs().sum() > 0
+    assert v.grad[:, :, prefix_len:].abs().sum() > 0
+
 def test_binned_value_targets_follow_the_value():
     from pi_zero_pytorch.pi_zero import BinnedValueLayer
 
@@ -278,15 +357,90 @@ def test_binned_value_targets_follow_the_value():
 
     values = torch.tensor([-1., -0.75, -0.5, -0.25, 0.])
 
-    # each value is encoded around its own bin, softly and as a hard target
-
     assert (value_layer.value_to_prob(values).argmax(dim = -1) == torch.arange(5)).all()
     assert (value_layer.value_to_prob(values, hard = True).argmax(dim = -1) == torch.arange(5)).all()
 
-    # so the critic loss depends on the target
-
     logits = torch.randn(5, 5)
-    assert not torch.allclose(value_layer.loss_fn(logits, values), value_layer.loss_fn(logits, torch.full((5,), -1.)))
+    loss_true = value_layer.loss_fn(logits, values)
+    loss_const = value_layer.loss_fn(logits, torch.full((5,), -1.))
+    loss_soft = value_layer.loss_fn(logits, values, hard_discretized_target = False)
+
+    assert not torch.allclose(loss_true, loss_const)
+    assert not torch.allclose(loss_true, loss_soft)
+
+    grad_values = torch.tensor([-0.6, -0.2], requires_grad = True)
+    (value_layer.value_to_prob(grad_values, hard = True) * torch.arange(5)).sum().backward()
+    assert grad_values.grad.abs().sum() > 0
+
+def test_fpo_policy_loss_gradient_and_noised_actions(monkeypatch):
+    from copy import deepcopy
+    import torch.nn.functional as F
+
+    torch.manual_seed(0)
+
+    model = π0(
+        dim = 32,
+        depth = 2,
+        dim_head = 8,
+        heads = 4,
+        dim_action_input = 4,
+        dim_joint_state = 6,
+        num_tokens = 64
+    )
+    old_actor = deepcopy(model)
+
+    images = torch.randn(2, 5, 32)
+    tokens = torch.randint(1, 64, (2, 8))
+    joint = torch.randn(2, 6)
+    actions = torch.randn(2, 6, 4)
+    advantages = torch.tensor([1., -1.])
+
+    seen_actions = []
+    flow_losses = []
+
+    orig_forward = model.forward
+
+    def record_forward(*args, **kwargs):
+        seen_actions.append((kwargs['actions'].detach(), kwargs['times'].detach()))
+        return orig_forward(*args, **kwargs)
+
+    def record_loss(pred, target, reduction = 'none'):
+        loss = F.huber_loss(pred, target, reduction = reduction)
+        flow_losses.append((loss, target.detach()))
+        return loss
+
+    monkeypatch.setattr(model, 'forward', record_forward)
+
+    loss = model.forward_for_policy_loss(
+        images,
+        tokens,
+        joint,
+        actions,
+        old_actor = old_actor,
+        advantages = advantages,
+        num_monte_carlo = 1,
+        fpo_loss_fn = record_loss
+    )
+
+    (flow_loss, target_flow), _ = flow_losses
+    noised_actions, times = seen_actions[0]
+
+    noise = actions - target_flow
+    assert torch.allclose(noised_actions, noise.lerp(actions, rearrange(times, 'b -> b 1 1')), atol = 1e-6)
+
+    params = [p for p in model.parameters() if p.requires_grad]
+    normed_advantages = F.layer_norm(advantages, advantages.shape, eps = 1e-5)
+    weighted_loss = (rearrange(normed_advantages, 'b -> b 1 1') * flow_loss).sum(dim = -1).mean()
+
+    policy_grads = torch.autograd.grad(loss, params, retain_graph = True, allow_unused = True)
+    expected_grads = torch.autograd.grad(weighted_loss, params, allow_unused = True)
+
+    assert any(g is not None for g in policy_grads)
+
+    for policy_grad, expected_grad in zip(policy_grads, expected_grads):
+        assert (policy_grad is None) == (expected_grad is None)
+        if policy_grad is not None:
+            assert torch.allclose(policy_grad, expected_grad, atol = 1e-6)
 
 def test_soft_mask():
     from pi_zero_pytorch.pi_zero import create_soft_inpaint_mask
@@ -328,15 +482,22 @@ def test_self_contained_rtc_guidance():
 
     assert flow_with_guidance.shape == actions.shape
 
-def test_rtc_guidance_in_sampling_goes_through_the_network():
-    # the rtc guidance vjp (Y - A1)^T diag(W) dA1/dA_tau must differentiate through the flow network,
-    # not only through A1 = A_tau + (1 - tau) * flow
-
-    import pi_zero_pytorch.pi_zero as pi_zero_module
-
+@param('pi05', (False, True))
+def test_rtc_guidance_in_sampling_goes_through_the_network(pi05):
     torch.manual_seed(0)
 
-    model = π0(dim = 32, depth = 2, dim_head = 8, heads = 4, dim_action_input = 4, dim_joint_state = 6, num_tokens = 64, pi05 = True, sample_soft_mask_lens = (2, 1, 3), odeint_kwargs = dict(method = 'euler'))
+    model = π0(
+        dim = 32,
+        depth = 2,
+        dim_head = 8,
+        heads = 4,
+        dim_action_input = 4,
+        dim_joint_state = 6,
+        num_tokens = 64,
+        pi05 = pi05,
+        sample_soft_mask_lens = (2, 1, 3),
+        odeint_kwargs = dict(method = 'euler')
+    )
 
     with torch.no_grad():
         for p in model.parameters():
@@ -348,29 +509,27 @@ def test_rtc_guidance_in_sampling_goes_through_the_network():
     frozen = torch.ones(2, 2, 4)
 
     seen = []
-    guidance_forward = pi_zero_module.RTCGuidance.forward
 
-    def record(self, noise_actions, pred_actions, frozen_actions, times, soft_mask, eps = 1e-4):
-        guidance = guidance_forward(self, noise_actions, pred_actions, frozen_actions, times, soft_mask, eps)
+    def record(_, inputs, guidance):
+        noise_actions, _, frozen_actions, times, soft_mask = inputs
         seen.append((noise_actions.detach().clone(), frozen_actions, times, soft_mask, guidance.detach()))
-        return guidance
 
-    pi_zero_module.RTCGuidance.forward = record
+    handle = model.rtc_guidance.register_forward_hook(record)
 
     try:
-        model.sample_actions(images, tokens, joint, trajectory_length = 6, steps = 4, frozen_actions = frozen, show_pbar = False)
+        with torch.no_grad():
+            sampled = model.sample_actions(images, tokens, joint, trajectory_length = 6, steps = 4, frozen_actions = frozen, show_pbar = False)
     finally:
-        pi_zero_module.RTCGuidance.forward = guidance_forward
+        handle.remove()
+
+    assert not sampled.requires_grad
 
     noised, frozen_padded, times, soft_mask, guidance = seen[1]
 
-    # the vjp through a fresh forward of the network
-
     noised = noised.clone().requires_grad_()
-    batch_times = torch.full((2,), float(times))
-    flow = model(images, tokens, joint, noised, times = batch_times, return_actions_flow = True)
-    pred_actions = noised + flow * (1. - batch_times[:, None, None])
-    expected = guidance_forward(model.rtc_guidance, noised, pred_actions, frozen_padded, batch_times[:1], soft_mask)
+    flow = model(images, tokens, joint, noised, times = times, return_actions_flow = True)
+    pred_actions = noised + flow * (1. - times)
+    expected = model.rtc_guidance(noised, pred_actions, frozen_padded, times, soft_mask)
 
     assert torch.allclose(guidance, expected, atol = 1e-5)
 
@@ -520,19 +679,20 @@ def test_train_time_rtc(model_predict_output):
         model_predict_output = model_predict_output
     )
 
-    vision = torch.randn(1, 32, 64)
-    commands = torch.randint(0, 100, (1, 32))
-    joint_state = torch.randn(1, 12)
-    actions = torch.randn(1, 32, 6)
+    vision = torch.randn(2, 32, 64)
+    commands = torch.randint(0, 100, (2, 32))
+    joint_state = torch.randn(2, 12)
+    actions = torch.randn(2, 32, 6)
 
     loss, _ = model(vision, commands, joint_state, actions)
     loss.backward()
 
     # after much training
 
-    sampled_actions = model(vision, commands, joint_state, frozen_actions = actions[:, -3:], trajectory_length = 32) # (1, 32, 6)
+    sampled_actions = model(vision, commands, joint_state, frozen_actions = actions[:, -3:], trajectory_length = 32) # (2, 32, 6)
 
-    assert sampled_actions.shape == (1, 32 - 3, 6)
+    assert sampled_actions.shape == (2, 32 - 3, 6)
+    assert not sampled_actions.requires_grad
 
 @pytest.fixture
 def pi_zero_six_workspace():
@@ -916,6 +1076,7 @@ def test_attend_grad_mask():
         batch, seq_len, prefix_len, mask,
         prefix_bidirectional_length = 3,
         discretized_action_length = 2,
+        ar_mask = ar_mask,
         device = device
     ) if torch.cuda.is_available() else None
 
