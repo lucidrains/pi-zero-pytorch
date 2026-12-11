@@ -641,9 +641,9 @@ class BinnedValueLayer(Module):
     ) -> Tensor: # float[... bins]
         requires_grad = value.requires_grad
 
-        distance = einx.subtract('..., bins -> ... bins', value, self.bins)
+        distance = einx.subtract('..., bins -> ... bins', value, self.bins).abs()
 
-        prob = (-distance / temperature).softmax(dim = -1)
+        prob = (-distance / temperature).softmax(dim = -1) # closer bins get more mass - a signed difference would give softmax(bins / temperature) for any value
 
         if not hard:
             return prob
