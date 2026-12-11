@@ -2049,7 +2049,11 @@ class PiZero(Module):
         noise = torch.randn_like(repeated_actions)
         times = torch.rand((repeated_batch,), device = self.device)
 
-        actor_inputs.update(noise = noise, times = times)
+        # forward does not noise the actions when returning the flow, so noise them here, as in training
+
+        noised_actions = noise.lerp(repeated_actions, rearrange(times, 'b -> b 1 1'))
+
+        actor_inputs.update(actions = noised_actions, times = times)
 
         target_flow = repeated_actions - noise
 
@@ -2068,7 +2072,9 @@ class PiZero(Module):
         flow_loss = fpo_loss_fn(pred_flow, target_flow, reduction = 'none')
         old_flow_loss = fpo_loss_fn(old_pred_flow, target_flow, reduction = 'none')
 
-        loss_diff = (flow_loss - old_flow_loss.detach())
+        # the flow matching loss stands in for the negative log likelihood, so the fpo log ratio is old loss - new loss
+
+        loss_diff = (old_flow_loss.detach() - flow_loss)
 
         loss_diff_clamped = loss_diff.clamp_max(loss_clamp_value).detach()
 
