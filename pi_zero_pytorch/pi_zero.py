@@ -642,9 +642,9 @@ class BinnedValueLayer(Module):
     ) -> Tensor: # float[... bins]
         requires_grad = value.requires_grad
 
-        distance = einx.subtract('..., bins -> ... bins', value, self.bins)
+        distance = einx.subtract('..., bins -> ... bins', value, self.bins).abs()
 
-        prob = (-distance / temperature).softmax(dim = -1)
+        prob = (-distance / temperature).softmax(dim = -1) # closer bins get more mass - a signed difference would give softmax(bins / temperature) for any value
 
         if not hard:
             return prob
@@ -1785,8 +1785,9 @@ class PiZero(Module):
             # handle probabilistic
 
             if cache_kv:
-                cached_state_kv = new_cached_state_kv
-                null_cached_state_kv = new_null_cached_state_kv
+                # the cached state does not depend on the noised actions, so the rtc guidance vjp does not need its graph
+                cached_state_kv = tree_map_tensor(new_cached_state_kv, lambda t: t.detach())
+                null_cached_state_kv = tree_map_tensor(new_null_cached_state_kv, lambda t: t.detach())
 
             pbar.update(1)
 
@@ -1845,7 +1846,6 @@ class PiZero(Module):
 
         return out, values
 
-    @torch.no_grad()
     def forward_with_reward_cfg(
         self,
         *args,
