@@ -269,13 +269,14 @@ That's it
 ```
 
 ```bibtex
-@inproceedings{anonymous2025flow,
-    title   = {Flow Policy Gradients for Legged Robots},
-    author  = {Anonymous},
-    booktitle = {Submitted to The Fourteenth International Conference on Learning Representations},
-    year    = {2025},
-    url     = {https://openreview.net/forum?id=BA6n0nmagi},
-    note    = {under review}
+@misc{yi2026flowpolicygradients,
+    title   = {Flow Policy Gradients for Robot Control},
+    author  = {Brent Yi and Hongsuk Choi and Himanshu Gaurav Singh and Xiaoyu Huang and Takara E. Truong and Carmelo Sferrazza and Yi Ma and Rocky Duan and Pieter Abbeel and Guanya Shi and Karen Liu and Angjoo Kanazawa},
+    year    = {2026},
+    eprint  = {2602.02481},
+    archivePrefix = {arXiv},
+    primaryClass = {cs.RO},
+    url     = {https://arxiv.org/abs/2602.02481},
 }
 ```
 
@@ -336,6 +337,54 @@ That's it
     archivePrefix = {arXiv},
     primaryClass = {cs.RO},
     url     = {https://arxiv.org/abs/2501.09747},
+}
+```
+
+```bibtex
+@misc{ping2026flowdppo,
+    title   = {Flow-DPPO: Divergence Proximal Policy Optimization for Flow Matching Models},
+    author  = {Hao Ping and others},
+    year    = {2026},
+    eprint  = {2606.11025},
+    archivePrefix = {arXiv},
+    primaryClass = {cs.LG},
+    url     = {https://arxiv.org/abs/2606.11025},
+}
+```
+
+```bibtex
+@misc{wang2026refporeflowregularizationflow,
+    title   = {ReFPO: Reflow Regularization for Flow Matching Policy Gradients},
+    author  = {Ge Wang and Yibo Peng and Fan Feng and Shenhao Yan and Chengsi Yao and Jiahao Yang and Honghao Cai and Yiming Zhao and Xi Li and Jinke Ren and Shuguang Cui and Yatong Han and Zhen Li},
+    year    = {2026},
+    eprint  = {2606.21086},
+    archivePrefix = {arXiv},
+    primaryClass = {cs.RO},
+    url     = {https://arxiv.org/abs/2606.21086},
+}
+```
+
+```bibtex
+@misc{jia2025antitheticnoisediffusionmodels,
+    title   = {Antithetic Noise in Diffusion Models},
+    author  = {Jing Jia and Sifan Liu and Bowen Song and Wei Yuan and Liyue Shen and Guanyang Wang},
+    year    = {2025},
+    eprint  = {2506.06185},
+    archivePrefix = {arXiv},
+    primaryClass = {cs.LG},
+    url     = {https://arxiv.org/abs/2506.06185},
+}
+```
+
+```bibtex
+@misc{gladstone2026explorativemodelingunlockingpretraining,
+    title   = {Explorative Modeling: Unlocking a Third Pretraining Axis and End-to-End Generation},
+    author  = {Alexi Gladstone and Heng Ji and Yilun Du},
+    year    = {2026},
+    eprint  = {2607.27372},
+    archivePrefix = {arXiv},
+    primaryClass = {cs.LG},
+    url     = {https://arxiv.org/abs/2607.27372},
 }
 ```
 

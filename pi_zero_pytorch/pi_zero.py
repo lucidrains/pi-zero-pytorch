@@ -5,7 +5,6 @@ os.environ["TOKENIZERS_PARALLELISM"] = "false"
 
 import math
 import bisect
-from copy import deepcopy
 from random import random, randrange
 from shutil import rmtree
 from pathlib import Path
@@ -223,6 +222,22 @@ def log_snr_to_alpha_sigma(log_snr):
     alpha = log_snr.sigmoid().sqrt()
     sigma = (-log_snr).sigmoid().sqrt()
     return alpha, sigma
+
+def sample_antithetic_noise(t, num_samples, antithetic = True):
+    # antithetic noise pairing (+z, -z) - Jia et al. https://arxiv.org/abs/2506.06185
+
+    batch_size, *dims = t.shape
+    num_draws = math.ceil(num_samples / 2) if antithetic else num_samples
+
+    noise = torch.randn((batch_size, num_draws, *dims), device = t.device, dtype = t.dtype)
+    return cat((noise, -noise), dim = 1)[:, :num_samples] if antithetic and num_samples > 1 else noise
+
+def sample_antithetic_times(t, num_samples, max_time = 1., antithetic = True):
+    batch_size = t.shape[0]
+    num_draws = math.ceil(num_samples / 2) if antithetic else num_samples
+
+    times = torch.rand((batch_size, num_draws), device = t.device, dtype = t.dtype) * max_time
+    return cat((times, times), dim = 1)[:, :num_samples] if antithetic and num_samples > 1 else times
 
 # rotary embedding
 
@@ -1202,7 +1217,9 @@ class PiZero(Module):
         ),
         predict_discretized_action_aux_loss = False,
         predict_discrete_action_loss_weight = 0.1,
-        discrete_action_pad_id = -1
+        discrete_action_pad_id = -1,
+        xm_candidates = 1,                   # explorative modeling (forward xm) - Gladstone et al. https://arxiv.org/abs/2607.27372
+        xm_antithetic_noise = True
     ):
         super().__init__()
         dim_time_cond = default(dim_time_cond, dim * 2)
@@ -1480,6 +1497,12 @@ class PiZero(Module):
 
         self.flow_loss_weight = flow_loss_weight
 
+        # explorative modeling
+
+        assert xm_candidates >= 1
+        self.xm_candidates = xm_candidates
+        self.xm_antithetic_noise = xm_antithetic_noise
+
         # sampling related
 
         self.odeint_fn = partial(odeint, **odeint_kwargs)
@@ -1641,6 +1664,7 @@ class PiZero(Module):
         return_states_for_replay = False,
         critic: Module | None = None,
         actions_last_step: Tensor | None = None, # float[b na da]
+        noise: Tensor | None = None,             # float[b na da]
     ):
         assert not self.is_critic
 
@@ -1752,7 +1776,9 @@ class PiZero(Module):
 
         # start with random gaussian noise - y0
 
-        noise = torch.randn((batch_size, trajectory_length, self.dim_action_input), device = self.device)
+        noise_shape = (batch_size, trajectory_length, self.dim_action_input)
+        noise = noise.to(self.device) if exists(noise) else torch.randn(noise_shape, device = self.device)
+        assert noise.shape == noise_shape
 
         # time steps
 
@@ -1957,6 +1983,92 @@ class PiZero(Module):
 
         evo_strat()
 
+    def _fpo_actor_inputs(
+        self,
+        images,
+        commands,
+        joint_state,
+        actions,
+        num_monte_carlo = 2,
+        antithetic_noise = True,
+        times: Tensor | None = None,
+        noise: Tensor | None = None,
+        **kwargs
+    ):
+        batch_size, *action_shape = actions.shape
+
+        if exists(times):
+            _, num_monte_carlo = times.shape
+        elif exists(noise):
+            _, num_monte_carlo, _, _ = noise.shape
+
+        if not exists(times):
+            max_time = (1. - self.max_timesteps ** -1) if self.model_predict_output == 'clean' else 1.
+            times = sample_antithetic_times(actions, num_monte_carlo, max_time = max_time, antithetic = antithetic_noise)
+
+        if not exists(noise):
+            noise = sample_antithetic_noise(actions, num_monte_carlo, antithetic = antithetic_noise)
+
+        assert times.shape == (batch_size, num_monte_carlo)
+        assert noise.shape == (batch_size, num_monte_carlo, *action_shape)
+
+        repeated_actions = repeat(actions, 'b ... -> (b n_mc) ...', n_mc = num_monte_carlo)
+        flat_times = rearrange(times, 'b n_mc -> (b n_mc)')
+        flat_noise = rearrange(noise, 'b n_mc na da -> (b n_mc) na da')
+
+        noised_actions = flat_noise.lerp(repeated_actions, rearrange(flat_times, 'b -> b 1 1'))
+        target_flow = repeated_actions - flat_noise
+
+        actor_inputs = tree_map_tensor(
+            dict(images = images, token_ids = commands, joint_state = joint_state, **kwargs),
+            lambda t: repeat(t, 'b ... -> (b n_mc) ...', n_mc = num_monte_carlo)
+        )
+
+        actor_inputs.update(actions = noised_actions, times = flat_times, return_actions_flow = True)
+
+        return actor_inputs, times, noise, target_flow
+
+    @torch.no_grad()
+    @move_input_tensors_to_device
+    def compute_old_flow(
+        self,
+        images,
+        commands,
+        joint_state,
+        actions,
+        num_monte_carlo = 2,
+        antithetic_noise = True,
+        times: Tensor | None = None,
+        noise: Tensor | None = None,
+        **kwargs
+    ):
+        assert not self.is_critic
+        assert 'return_actions_flow' not in kwargs
+
+        # refpo algorithm 1 - freeze (times, noise) and precompute old velocities once before epochs
+        # Wang et al. https://arxiv.org/abs/2606.21086
+
+        actor_inputs, times, noise, _ = self._fpo_actor_inputs(
+            images, commands, joint_state, actions,
+            num_monte_carlo = num_monte_carlo,
+            antithetic_noise = antithetic_noise,
+            times = times,
+            noise = noise,
+            **kwargs
+        )
+
+        was_training = self.training
+        self.eval()
+        try:
+            old_pred_flow = self.forward(**actor_inputs)
+        finally:
+            self.train(was_training)
+
+        _, num_monte_carlo = times.shape
+        old_pred_flow = rearrange(old_pred_flow, '(b n_mc) na da -> b n_mc na da', n_mc = num_monte_carlo)
+
+        return times, noise, old_pred_flow
+
     @move_input_tensors_to_device
     def forward_for_policy_loss(
         self,
@@ -1964,80 +2076,81 @@ class PiZero(Module):
         commands,
         joint_state,
         actions,
-        old_actor: PiZero,
-        advantages: Tensor, # float[b t]
+        old_actor: PiZero | None = None,
+        advantages: Tensor | None = None,       # float[b] | float[b na]
         clip_eps = 0.2,
         norm_eps = 1e-5,
         num_monte_carlo = 2,
-        loss_clamp_value = 5.,
+        loss_clamp_value = 4.,
         fpo_loss_fn = F.huber_loss,
+        times: Tensor | None = None,            # float[b n_mc]
+        noise: Tensor | None = None,            # float[b n_mc na da]
+        old_pred_flow: Tensor | None = None,    # float[b n_mc na da]
+        antithetic_noise = True,
+        vel_kl_threshold: float | None = 0.08,  # flow-dppo - Ping et al. https://arxiv.org/abs/2606.11025
+        reflow_weight: float = 0.04,            # refpo - Wang et al. https://arxiv.org/abs/2606.21086
+        dual_clip_threshold: float | None = 3., # dual-clip ppo - Ye et al. https://arxiv.org/abs/1912.09729
+        xm_temperature: float | None = None,    # explorative modeling - Gladstone et al. https://arxiv.org/abs/2607.27372
         **kwargs,
     ):
-        batch = size(actions, '[b] ...')
-
         assert not self.is_critic
         assert 'return_actions_flow' not in kwargs
+        assert exists(advantages) and (exists(old_actor) or exists(old_pred_flow))
+        assert not exists(old_pred_flow) or (exists(times) and exists(noise))
 
-        actor_inputs = dict(
-            images = images,
-            token_ids = commands,
-            joint_state = joint_state,
-            actions = actions,
-            return_actions_flow = True,
+        # flow matching policy optimization - McAllister et al. https://arxiv.org/abs/2507.21053
+
+        actor_inputs, times, _, target_flow = self._fpo_actor_inputs(
+            images, commands, joint_state, actions,
+            num_monte_carlo = num_monte_carlo,
+            antithetic_noise = antithetic_noise,
+            times = times,
+            noise = noise,
             **kwargs
         )
 
-        # flow matching policy optimization - McAllister et al.
-        # https://arxiv.org/abs/2507.21053
-
-        # generate random noise and timesteps - in paper they noted even num monte carlo of 1 did well - lets do 2
-
-        actor_inputs, advantages = tree_map_tensor((actor_inputs, advantages), lambda t: repeat(t, 'b ... -> (b n_mc) ...', n_mc = num_monte_carlo))
-
-        repeated_batch = batch * num_monte_carlo
-
-        repeated_actions = actor_inputs['actions']
-
-        noise = torch.randn_like(repeated_actions)
-        times = torch.rand((repeated_batch,), device = self.device)
-
-        noised_actions = noise.lerp(repeated_actions, rearrange(times, 'b -> b 1 1'))
-
-        actor_inputs.update(actions = noised_actions, times = times)
-
-        target_flow = repeated_actions - noise
-
-        # random times and noises and do flow loss calculation manually for more control
+        _, num_monte_carlo = times.shape
 
         pred_flow = self.forward(**actor_inputs)
 
-        with torch.no_grad():
-            old_actor.eval()
-            old_pred_flow = old_actor(**actor_inputs)
+        if exists(old_pred_flow):
+            old_pred_flow = rearrange(old_pred_flow, 'b n_mc na da -> (b n_mc) na da').detach()
+            assert old_pred_flow.shape == pred_flow.shape
+        else:
+            with torch.no_grad():
+                old_actor.eval()
+                old_pred_flow = old_actor(**actor_inputs)
 
-        # asymmetric spo - ppo for positive advantages, spo for negative
-        # proposed by fpo++ paper for legged robots
-        # https://openreview.net/forum?id=BA6n0nmagi
+        # per-sample flow loss summed across action dim - fpo++ (Yi et al. https://arxiv.org/abs/2602.02481)
 
-        flow_loss = fpo_loss_fn(pred_flow, target_flow, reduction = 'none')
-        old_flow_loss = fpo_loss_fn(old_pred_flow, target_flow, reduction = 'none')
+        flow_loss = fpo_loss_fn(pred_flow, target_flow, reduction = 'none').sum(dim = -1)
+        old_flow_loss = fpo_loss_fn(old_pred_flow, target_flow, reduction = 'none').sum(dim = -1)
 
         # flow loss stands in for nll, so log ratio is old - new
 
-        loss_diff = old_flow_loss.detach() - flow_loss
-        loss_diff = straight_through(loss_diff, loss_diff.clamp_max(loss_clamp_value))
+        raw_loss_diff = old_flow_loss.detach() - flow_loss
+        loss_diff = straight_through(raw_loss_diff, raw_loss_diff.clamp(-loss_clamp_value, loss_clamp_value))
 
         # ppo, spo, or both (asymmetric spo)
 
         ratio = loss_diff.exp()
 
         advantages = F.layer_norm(advantages, advantages.shape, eps = norm_eps)
+        advantages = repeat(advantages, 'b ... -> (b n_mc) ...', n_mc = num_monte_carlo)
 
-        advantages = rearrange(advantages, 'b -> b 1 1')
+        if advantages.ndim == 1:
+            advantages = rearrange(advantages, 'b -> b 1')
 
-        calc_spo = lambda: ratio * advantages - advantages.abs() * (ratio - 1.).square() / (2 * clip_eps)
+        def calc_spo():
+            return ratio * advantages - advantages.abs() * (ratio - 1.).square() / (2 * clip_eps)
 
-        calc_ppo = lambda: torch.min(ratio * advantages, ratio.clamp(1. - clip_eps, 1. + clip_eps) * advantages)
+        def calc_ppo():
+            surr = torch.min(ratio * advantages, ratio.clamp(1. - clip_eps, 1. + clip_eps) * advantages)
+
+            if exists(dual_clip_threshold):
+                surr = torch.where(advantages < 0., torch.max(surr, dual_clip_threshold * advantages), surr)
+
+            return surr
 
         if self.use_asymmetric_spo:
             policy_loss = torch.where(advantages >= 0., calc_ppo(), calc_spo())
@@ -2046,11 +2159,39 @@ class PiZero(Module):
         else:
             policy_loss = calc_ppo()
 
-        # sum across actions, then average
+        # flow-dppo - asymmetric velocity kl divergence mask - Ping et al. https://arxiv.org/abs/2606.11025
 
-        policy_loss = policy_loss.sum(dim = -1)
+        if exists(vel_kl_threshold):
+            with torch.no_grad():
+                vel_kl = 0.5 * (pred_flow - old_pred_flow).square().mean(dim = -1)
+                moving_away = (advantages * raw_loss_diff) > 0.
+                mask_out = moving_away & (vel_kl > vel_kl_threshold)
 
-        return -policy_loss.mean()
+            policy_loss = policy_loss.masked_fill(mask_out, 0.)
+
+        loss = -policy_loss
+
+        # refpo - unweighted reflow regularization reusing the same forward pass - Wang et al. https://arxiv.org/abs/2606.21086
+
+        if reflow_weight > 0.:
+            loss = loss + reflow_weight * flow_loss
+
+        # explorative modeling (xm) across mc noise candidates - Gladstone et al. https://arxiv.org/abs/2607.27372
+
+        if not exists(xm_temperature) or num_monte_carlo <= 1:
+            return loss.mean()
+
+        assert xm_temperature >= 0.
+
+        candidate_nll = reduce(flow_loss.detach(), '(b n_mc) na -> b n_mc', 'mean', n_mc = num_monte_carlo)
+        candidate_loss = reduce(loss, '(b n_mc) na -> b n_mc', 'mean', n_mc = num_monte_carlo)
+
+        if xm_temperature > 0.:
+            weights = F.softmin(candidate_nll / xm_temperature, dim = -1)
+            return (weights * candidate_loss).sum(dim = -1).mean()
+
+        best_indices = candidate_nll.argmin(dim = -1, keepdim = True)
+        return candidate_loss.gather(-1, best_indices).mean()
 
     @move_input_tensors_to_device
     def forward_for_critic_loss(
@@ -2092,6 +2233,57 @@ class PiZero(Module):
 
         return torch.max(clipped_loss, loss).mean()
 
+    def _forward_xm_extra_flow(
+        self,
+        token_ids,
+        joint_state,
+        orig_actions,
+        times,
+        extra_noise,
+        cached_state_keys_values,
+        *,
+        action_prefix_mask = None,
+        latents = None,
+        internal_state_tokens = None,
+        discretized_action_length = 0,
+        knowledge_insulate = False
+    ):
+        # explorative modeling (forward xm) - Gladstone et al. https://arxiv.org/abs/2607.27372
+        # vlm runs once; action expert evaluates the remaining k - 1 noise candidates against cached vlm k/v
+
+        _, num_extra, _, _ = extra_noise.shape
+
+        def rep(t):
+            return repeat(t, 'b ... -> (b k) ...', k = num_extra) if exists(t) else None
+
+        extra_noise = rearrange(extra_noise, 'b k na da -> (b k) na da')
+        extra_actions = rep(orig_actions)
+        extra_times = rep(times)
+
+        padded_times = pad_right_ndim(extra_times, extra_actions.ndim - extra_times.ndim)
+        noised_actions = extra_noise.lerp(extra_actions, padded_times)
+
+        if exists(action_prefix_mask):
+            noised_actions = einx.where('b na, b na d, b na d', rep(action_prefix_mask), extra_actions, noised_actions)
+
+        if discretized_action_length > 0:
+            cached_state_keys_values = tree_map_tensor(cached_state_keys_values, lambda t: t[..., :-discretized_action_length, :])
+
+        pred_flow = self.forward(
+            images = None,
+            token_ids = rep(token_ids),
+            joint_state = rep(joint_state),
+            actions = noised_actions,
+            times = extra_times,
+            latents = rep(latents),
+            internal_state_tokens = rep(internal_state_tokens),
+            cached_state_keys_values = tree_map_tensor(cached_state_keys_values, rep),
+            return_actions_flow = True,
+            knowledge_insulate = knowledge_insulate
+        )
+
+        return pred_flow, extra_actions - extra_noise
+
     @move_input_tensors_to_device
     def forward(
         self,
@@ -2100,7 +2292,7 @@ class PiZero(Module):
         joint_state: Tensor,                                     # float[b djs] - joint state
         actions: Tensor | None = None,                           # float[b na da] - action
         times: Tensor | None = None,                             # float[b]
-        noise: Tensor | None = None,                             # float[b na da]
+        noise: Tensor | None = None,                             # float[b na da] | float[b k na da]
         latents: Tensor | None = None,                           # float[d] | float[b d]
         reward_tokens: Tensor | None = None,                     # float[b d]
         internal_state_tokens: Tensor | None = None,             # float[b ns d]
@@ -2118,13 +2310,14 @@ class PiZero(Module):
         return_unreduced_loss = False,
         knowledge_insulate = False,
         visual_tokens: Tensor | None = None,                     # float[b nv d]
+        xm_candidates: int | None = None,
         **kwargs
     ):
         inferencing = exists(cached_state_keys_values)
         assert not (inferencing and not return_actions_flow), 'must be generating action trajectory if receiving cached state key values'
 
         if not exists(actions) and not self.is_critic:
-            return self.sample_actions(images, token_ids, joint_state, **kwargs)
+            return self.sample_actions(images, token_ids, joint_state, noise = noise, **kwargs)
 
         batch, orig_actions, device = size(token_ids, '[b] ...'), actions, token_ids.device
 
@@ -2147,10 +2340,24 @@ class PiZero(Module):
         # if not returning the actions predicted flow, assume training and noise the actions for loss
 
         action_prefix_mask = None
+        xm_candidates = default(xm_candidates, self.xm_candidates)
+        assert xm_candidates >= 1
+
+        use_xm = xm_candidates > 1 and return_action_flow_loss and not return_actions_flow and not self.is_critic
 
         if not return_actions_flow and not self.is_critic:
-            noise = default(noise, torch.randn_like(actions))
+            if use_xm:
+                assert not self.has_recurrent_memories, 'xm_candidates > 1 is not supported with recurrent memory tokens'
 
+                if exists(noise):
+                    assert noise.shape == (batch, xm_candidates, *actions.shape[1:])
+                    candidate_noises = noise
+                else:
+                    candidate_noises = sample_antithetic_noise(actions, xm_candidates, antithetic = self.xm_antithetic_noise)
+
+                noise = candidate_noises[:, 0]
+            else:
+                noise = default(noise, torch.randn_like(actions))
 
             flow = actions - noise
             padded_times = rearrange(times, 'b -> b 1 1')
@@ -2230,6 +2437,8 @@ class PiZero(Module):
             joint_state_tokens = joint_state_tokens.unsqueeze(1)
 
         # additional internal state tokens
+
+        orig_internal_state_tokens = internal_state_tokens
 
         if not exists(internal_state_tokens):
             internal_state_tokens = joint_state_tokens.new_empty((batch, 0, self.dim_internal_state))
@@ -2589,7 +2798,8 @@ class PiZero(Module):
                     cached_state_keys_values = next(cached_state_key_values_iter),
                     rotary_emb = rotary_emb,
                     mask = mask,
-                    ar_mask = ar_mask
+                    ar_mask = ar_mask,
+                    knowledge_insulate = knowledge_insulate
                 )
 
                 if exists(gate):
@@ -2708,25 +2918,48 @@ class PiZero(Module):
         flow_loss = zero
 
         if return_action_flow_loss:
-            flow_loss = self.loss_fn(pred_actions_flow, flow)
-
-            flow_loss = reduce(flow_loss, 'b ... d -> b ...', 'mean')
-
             # maybe mask out
             # for 1. the loss for invalid task labels from GR-3 paper for improved language following
             # for 2. the train time rtc
 
-            is_not_invalid_mask = None
-            if exists(task_status):
-                is_not_invalid_mask = task_status != self.task_status_is_invalid
-
+            is_not_invalid_mask = (task_status != self.task_status_is_invalid) if exists(task_status) else None
             is_not_action_prefix_mask = maybe(torch.logical_not)(action_prefix_mask)
+            flow_loss_mask = and_masks([is_not_invalid_mask, is_not_action_prefix_mask])
 
-            mask = and_masks([is_not_invalid_mask, is_not_action_prefix_mask])
+            def calc_flow_loss(pred, target, loss_mask, dim = slice(1, None)):
+                elementwise = reduce(self.loss_fn(pred, target), 'b ... d -> b ...', 'mean')
+                return masked_mean(elementwise, loss_mask, dim = dim)
 
-            # mask out and reduce
+            if not use_xm:
+                flow_loss = calc_flow_loss(pred_actions_flow, flow, flow_loss_mask, reduce_loss_dim)
+            else:
+                num_extra = xm_candidates - 1
 
-            flow_loss = masked_mean(flow_loss, mask, dim = reduce_loss_dim)
+                extra_pred_flow, extra_target_flow = self._forward_xm_extra_flow(
+                    token_ids,
+                    joint_state,
+                    orig_actions,
+                    times,
+                    candidate_noises[:, 1:],
+                    next_state_cached_keys_values,
+                    action_prefix_mask = action_prefix_mask,
+                    latents = latents,
+                    internal_state_tokens = orig_internal_state_tokens,
+                    discretized_action_length = discretized_action_length,
+                    knowledge_insulate = knowledge_insulate
+                )
+
+                extra_mask = repeat(flow_loss_mask, 'b ... -> (b k) ...', k = num_extra) if exists(flow_loss_mask) else None
+
+                loss_0 = calc_flow_loss(pred_actions_flow, flow, flow_loss_mask)
+                loss_extra = calc_flow_loss(extra_pred_flow, extra_target_flow, extra_mask)
+                loss_extra = rearrange(loss_extra, '(b k) -> b k', k = num_extra)
+
+                candidate_losses, _ = pack((loss_0, loss_extra), 'b *')
+                flow_loss = candidate_losses.amin(dim = -1)
+
+                if not return_unreduced_loss:
+                    flow_loss = masked_mean(flow_loss, is_not_invalid_mask)
 
         # maybe discrete action embed loss
 
@@ -3074,39 +3307,91 @@ class EFPO(Module):
 
         return replay_buffer
 
+    def precompute_old_flows(
+        self,
+        dataset: Dataset,
+        memories: ReplayBuffer,
+        batch_size: int,
+        num_monte_carlo: int,
+        antithetic_noise: bool
+    ):
+        # refpo algorithm 1 - freeze (times, noise) and precompute old velocities once before epochs
+
+        num_episodes = memories.num_episodes
+        max_timesteps = int(memories.episode_lens[:num_episodes].max())
+        _, _, traj_len, action_dim = memories.data['actions'].shape
+
+        probe_shape = (num_episodes, max_timesteps, num_monte_carlo)
+        flow_shape = (*probe_shape, traj_len, action_dim)
+
+        mc_times = torch.empty(probe_shape)
+        mc_noise = torch.empty(flow_shape)
+        old_pred_flows = torch.empty(flow_shape)
+
+        actor = self.unwrapped_actor
+
+        for batch in DataLoader(dataset, batch_size = batch_size, shuffle = False):
+            images, commands, joint_state, actions, indices = [batch[k] for k in ('images', 'token_ids', 'joint_state', 'actions', '_indices')]
+
+            times, noise, old_pred_flow = actor.compute_old_flow(
+                images,
+                commands,
+                joint_state,
+                actions,
+                num_monte_carlo = num_monte_carlo,
+                antithetic_noise = antithetic_noise
+            )
+
+            ep_ids, step_ids = indices.unbind(dim = -1)
+            mc_times[ep_ids, step_ids] = times.float().cpu()
+            mc_noise[ep_ids, step_ids] = noise.float().cpu()
+            old_pred_flows[ep_ids, step_ids] = old_pred_flow.float().cpu()
+
+        return mc_times, mc_noise, old_pred_flows
+
     def learn_agent(
         self,
         memories: ReplayBuffer,
         fitnesses = None,
         epochs = 2,
-        batch_size = 16
+        batch_size = 16,
+        num_monte_carlo = 2,
+        antithetic_noise = True,
+        **policy_loss_kwargs
     ):
         actor_fpo_loss_fn = self.agent.actor_fpo_loss_fn
 
-        self.agent.train()
+        # dataset
 
-        # dataset and dataloader
-
-        dataloader = memories.dataloader(
-            batch_size = batch_size,
+        dataset = memories.dataset(
             timestep_level = True,
-            shuffle = True,
+            return_indices = True,
             fieldname_map = dict(
                 text = 'token_ids',
                 internal = 'joint_state'
             )
         )
 
-        # copy of old actor
+        mc_times, mc_noise, old_pred_flows = self.precompute_old_flows(
+            dataset,
+            memories,
+            batch_size = batch_size,
+            num_monte_carlo = num_monte_carlo,
+            antithetic_noise = antithetic_noise
+        )
 
-        old_actor = deepcopy(self.unwrapped_actor)
+        dataloader = DataLoader(dataset, batch_size = batch_size, shuffle = True)
+
+        self.agent.train()
 
         # training loop
 
         for _ in range(epochs):
             for batch in dataloader:
 
-                images, commands, joint_state, actions, actions_last_step, old_values, advantages = [batch[k] for k in ('images', 'token_ids', 'joint_state', 'actions', 'actions_last_step', 'value', 'advantage')]
+                images, commands, joint_state, actions, actions_last_step, old_values, advantages, indices = [batch[k] for k in ('images', 'token_ids', 'joint_state', 'actions', 'actions_last_step', 'value', 'advantage', '_indices')]
+
+                ep_ids, step_ids = indices.unbind(dim = -1)
 
                 # advantages are pre-computed per-episode before training
 
@@ -3115,9 +3400,12 @@ class EFPO(Module):
                     commands,
                     joint_state,
                     actions,
-                    old_actor = old_actor,
                     advantages = advantages,
-                    fpo_loss_fn = actor_fpo_loss_fn
+                    times = mc_times[ep_ids, step_ids],
+                    noise = mc_noise[ep_ids, step_ids],
+                    old_pred_flow = old_pred_flows[ep_ids, step_ids],
+                    fpo_loss_fn = actor_fpo_loss_fn,
+                    **policy_loss_kwargs
                 )
 
                 actor_loss.backward()

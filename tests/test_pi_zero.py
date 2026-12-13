@@ -419,7 +419,8 @@ def test_fpo_policy_loss_gradient_and_noised_actions(monkeypatch):
         old_actor = old_actor,
         advantages = advantages,
         num_monte_carlo = 1,
-        fpo_loss_fn = record_loss
+        fpo_loss_fn = record_loss,
+        reflow_weight = 0.
     )
 
     (flow_loss, target_flow), _ = flow_losses
@@ -441,6 +442,136 @@ def test_fpo_policy_loss_gradient_and_noised_actions(monkeypatch):
         assert (policy_grad is None) == (expected_grad is None)
         if policy_grad is not None:
             assert torch.allclose(policy_grad, expected_grad, atol = 1e-6)
+
+@param('pi05', (False, True))
+@param('knowledge_insulate', (False, True))
+def test_explorative_modeling(pi05, knowledge_insulate):
+    torch.manual_seed(0)
+
+    model = π0(
+        dim = 32,
+        depth = 2,
+        dim_head = 8,
+        heads = 4,
+        dim_action_input = 4,
+        dim_joint_state = 6,
+        dim_internal_state = 10,
+        num_tokens = 64,
+        pi05 = pi05,
+        xm_candidates = 4
+    )
+
+    with torch.no_grad():
+        for p in model.parameters():
+            p.add_(torch.randn_like(p) * 0.05)
+
+    images = torch.randn(2, 5, 32)
+    tokens = torch.randint(1, 64, (2, 8))
+    joint = torch.randn(2, 6)
+    actions = torch.randn(2, 6, 4)
+    internal = torch.randn(2, 3, 10)
+    times = torch.full((2,), 0.4)
+    noises = torch.randn(2, 4, 6, 4)
+
+    # cached-vlm forward xm (1x vlm + 3x action expert) matches 4 full passes + winner-take-all min
+
+    loss_xm, (_, _, flow_xm) = model(
+        images, tokens, joint, actions,
+        times = times,
+        noise = noises,
+        internal_state_tokens = internal,
+        knowledge_insulate = knowledge_insulate
+    )
+
+    ref_flows = []
+
+    for k in range(4):
+        _, (lang_ref, _, flow_k) = model(
+            images, tokens, joint, actions,
+            times = times,
+            noise = noises[:, k],
+            internal_state_tokens = internal,
+            xm_candidates = 1,
+            knowledge_insulate = knowledge_insulate,
+            return_unreduced_loss = True
+        )
+        ref_flows.append(flow_k)
+
+    flow_ref = torch.stack(ref_flows, dim = 1).amin(dim = -1).mean()
+    loss_ref = lang_ref.mean() + flow_ref
+
+    assert torch.allclose(flow_xm, flow_ref, atol = 1e-5)
+    assert torch.allclose(loss_xm, loss_ref, atol = 1e-5)
+
+    params = [p for p in model.parameters() if p.requires_grad]
+    grads_xm = torch.autograd.grad(loss_xm, params, allow_unused = True)
+    grads_ref = torch.autograd.grad(loss_ref, params, allow_unused = True)
+
+    assert any(g is not None for g in grads_xm)
+
+    for g_xm, g_ref in zip(grads_xm, grads_ref):
+        assert (g_xm is None) == (g_ref is None)
+        if g_xm is not None:
+            assert torch.allclose(g_xm, g_ref, atol = 1e-4, rtol = 1e-4)
+
+@param('xm_temperature', (None, 0.05, 0.))
+def test_fpo_refpo_flow_dppo_and_xm(xm_temperature):
+    from copy import deepcopy
+
+    torch.manual_seed(0)
+
+    model = π0(
+        dim = 32,
+        depth = 2,
+        dim_head = 8,
+        heads = 4,
+        dim_action_input = 4,
+        dim_joint_state = 6,
+        num_tokens = 64
+    )
+    old_actor = deepcopy(model)
+
+    images = torch.randn(2, 5, 32)
+    tokens = torch.randint(1, 64, (2, 8))
+    joint = torch.randn(2, 6)
+    actions = torch.randn(2, 6, 4)
+    advantages = torch.tensor([1., -1.])
+
+    # antithetic probes (+z, -z) with shared timesteps + precomputed old velocities (refpo alg 1)
+
+    times, noise, old_pred_flow = old_actor.compute_old_flow(
+        images, tokens, joint, actions,
+        num_monte_carlo = 4
+    )
+
+    assert torch.allclose(times[:, :2], times[:, 2:])
+    assert torch.allclose(noise[:, :2], -noise[:, 2:])
+
+    with torch.no_grad():
+        for p in model.parameters():
+            p.add_(torch.randn_like(p) * 0.05)
+
+    loss_precomputed = model.forward_for_policy_loss(
+        images, tokens, joint, actions,
+        advantages = advantages,
+        times = times,
+        noise = noise,
+        old_pred_flow = old_pred_flow,
+        xm_temperature = xm_temperature
+    )
+
+    loss_old_actor = model.forward_for_policy_loss(
+        images, tokens, joint, actions,
+        old_actor = old_actor,
+        advantages = advantages,
+        times = times,
+        noise = noise,
+        xm_temperature = xm_temperature
+    )
+
+    assert torch.allclose(loss_precomputed, loss_old_actor, atol = 1e-5)
+
+    loss_precomputed.backward()
 
 def test_soft_mask():
     from pi_zero_pytorch.pi_zero import create_soft_inpaint_mask
