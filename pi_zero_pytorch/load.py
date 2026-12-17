@@ -103,6 +103,8 @@ def create_pizero_config_for_pi0(pi0_config):
     state_ff_expand = (pg['mlp_hidden'] * 3) / (pg['dim'] * 2)
     action_ff_expand = (ge['mlp_hidden'] * 3) / (ge['dim'] * 2)
 
+    is_pi05 = pi0_config.get('type') == 'pi05' or pi0_config.get('pi05', False)
+
     return dict(
         dim = pg['dim'],
         dim_action = ge['dim'],
@@ -122,11 +124,12 @@ def create_pizero_config_for_pi0(pi0_config):
         time_sinusoidal = True,
         time_min_period = 0.004,
         time_max_period = 4.0,
-        time_infused_action_tokens = True,
-        layer_time_cond = pi0_config.get('type') == 'pi05' or pi0_config.get('pi05', False),
+        time_infused_action_tokens = not is_pi05,
+        layer_time_cond = is_pi05,
         token_scale = pg['dim'] ** 0.5,
         activation = 'gelu_pytorch_tanh',
-        pi05 = pi0_config.get('type') == 'pi05' or pi0_config.get('pi05', False),
+        pi05 = is_pi05,
+        bidirectional_language_prefix = True,
         action_dit_norm_all_linears = False,
     )
 
@@ -156,8 +159,9 @@ def build_converted_state_dict(pi_weights, pz_state):
         pz_state['to_time_cond.1.layers.0.0.weight'].copy_(pi_weights.get_tensor('time_mlp_in.weight'))
         pz_state['to_time_cond.1.layers.0.0.bias'].copy_(pi_weights.get_tensor('time_mlp_in.bias'))
     if 'time_mlp_out.weight' in pi_keys:
-        pz_state['to_time_cond.1.layers.1.weight'].copy_(pi_weights.get_tensor('time_mlp_out.weight'))
-        pz_state['to_time_cond.1.layers.1.bias'].copy_(pi_weights.get_tensor('time_mlp_out.bias'))
+        out_prefix = 'to_time_cond.1.layers.1.0' if 'to_time_cond.1.layers.1.0.weight' in pz_state else 'to_time_cond.1.layers.1'
+        pz_state[f'{out_prefix}.weight'].copy_(pi_weights.get_tensor('time_mlp_out.weight'))
+        pz_state[f'{out_prefix}.bias'].copy_(pi_weights.get_tensor('time_mlp_out.bias'))
 
     # Action-time fusion (for PI0 style)
     if 'action_time_mlp_in.weight' in pi_keys:
@@ -196,11 +200,13 @@ def build_converted_state_dict(pi_weights, pz_state):
         if has_adaptive_norms:
             # AdaptiveRMSNorm
             # input_layernorm -> cond_layers[i][0]
-            pz_state[f'cond_layers.{i}.0.norm.weight'].copy_(pi_weights.get_tensor(f'{pi_e}.input_layernorm.weight'))
+            if f'{pi_e}.input_layernorm.weight' in pi_keys:
+                pz_state[f'cond_layers.{i}.0.norm.weight'].copy_(pi_weights.get_tensor(f'{pi_e}.input_layernorm.weight'))
             pz_state[f'cond_layers.{i}.0.to_modulation.weight'].copy_(pi_weights.get_tensor(f'{pi_e}.input_layernorm.dense.weight'))
             pz_state[f'cond_layers.{i}.0.to_modulation.bias'].copy_(pi_weights.get_tensor(f'{pi_e}.input_layernorm.dense.bias'))
             # post_attention_layernorm -> cond_layers[i][1] (was index 2 in old 4-element structure)
-            pz_state[f'cond_layers.{i}.1.norm.weight'].copy_(pi_weights.get_tensor(f'{pi_e}.post_attention_layernorm.weight'))
+            if f'{pi_e}.post_attention_layernorm.weight' in pi_keys:
+                pz_state[f'cond_layers.{i}.1.norm.weight'].copy_(pi_weights.get_tensor(f'{pi_e}.post_attention_layernorm.weight'))
             pz_state[f'cond_layers.{i}.1.to_modulation.weight'].copy_(pi_weights.get_tensor(f'{pi_e}.post_attention_layernorm.dense.weight'))
             pz_state[f'cond_layers.{i}.1.to_modulation.bias'].copy_(pi_weights.get_tensor(f'{pi_e}.post_attention_layernorm.dense.bias'))
         else:
@@ -229,7 +235,8 @@ def build_converted_state_dict(pi_weights, pz_state):
     # Check if final_actions_norm is Adaptive (has .norm submodule) or standard RMSNorm
     if 'final_actions_norm.norm.weight' in pz_state:
         # AdaptiveRMSNorm
-        pz_state['final_actions_norm.norm.weight'].copy_(pi_weights.get_tensor(f'{expert_norm_p}.weight'))
+        if f'{expert_norm_p}.weight' in pi_keys:
+            pz_state['final_actions_norm.norm.weight'].copy_(pi_weights.get_tensor(f'{expert_norm_p}.weight'))
 
         if f'{expert_norm_p}.dense.weight' in pi_keys:
             pz_state['final_actions_norm.to_modulation.weight'].copy_(pi_weights.get_tensor(f'{expert_norm_p}.dense.weight'))

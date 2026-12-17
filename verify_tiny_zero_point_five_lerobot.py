@@ -155,6 +155,7 @@ def create_tiny_pizero():
         time_infused_action_tokens = False,
         layer_time_cond = True,
         pi05 = True,
+        bidirectional_language_prefix = True,
         vit = vit,
         vit_dim = SIGLIP_DIM,
         dim_time_cond = DIM,

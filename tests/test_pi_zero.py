@@ -1727,10 +1727,12 @@ def test_pi1_value_expert_and_qgf(monkeypatch):
         assert val.quantile[0] > 0.85
         assert val.quantile[1] < 0.6
 
-        noise = torch.randn(batch_size, 2, 2)
+        eval_batch = 64
+        eval_images, eval_tokens, eval_joint = (t[:1].expand(eval_batch, *t.shape[1:]) for t in (images, tokens, joint))
+        noise = torch.randn(eval_batch, 2, 2)
 
         bc_actions = model(
-            train_images, train_tokens, train_joint,
+            eval_images, eval_tokens, eval_joint,
             trajectory_length = 2,
             steps = 6,
             noise = noise,
@@ -1739,7 +1741,7 @@ def test_pi1_value_expert_and_qgf(monkeypatch):
         )
 
         opt_actions = model(
-            train_images, train_tokens, train_joint,
+            eval_images, eval_tokens, eval_joint,
             trajectory_length = 2,
             steps = 6,
             noise = noise,
@@ -1752,10 +1754,10 @@ def test_pi1_value_expert_and_qgf(monkeypatch):
 
         # one-line QGF
 
-        qgf_actions = model(train_images, train_tokens, train_joint, trajectory_length = 2, steps = 6, noise = noise, advantage_quantiles = 0.0, qgf_scale = 5., show_pbar = False)
+        qgf_actions = model(eval_images, eval_tokens, eval_joint, trajectory_length = 2, steps = 6, noise = noise, advantage_quantiles = 0.0, qgf_scale = 5., show_pbar = False)
 
-        q_bc = model.forward_value_expert(train_images, train_tokens, train_joint, actions = bc_actions).q.mean()
-        q_qgf = model.forward_value_expert(train_images, train_tokens, train_joint, actions = qgf_actions).q.mean()
+        q_bc = model.forward_value_expert(eval_images, eval_tokens, eval_joint, actions = bc_actions).q.mean()
+        q_qgf = model.forward_value_expert(eval_images, eval_tokens, eval_joint, actions = qgf_actions).q.mean()
 
         assert qgf_actions.mean() > bc_actions.mean()
         assert q_qgf > q_bc

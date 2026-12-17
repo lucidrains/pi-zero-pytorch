@@ -1318,6 +1318,7 @@ class PiZero(Module):
         dim_internal_state: int | None = None,
         num_action_register_tokens = 4,
         pi05 = False,
+        bidirectional_language_prefix = False,
         token_scale: float | None = None,  # Override token scaling (None = auto sqrt(dim), 1.0 = no scaling)
         attn_kwargs: dict = dict(),
         ff_kwargs: dict = dict(),
@@ -1384,6 +1385,7 @@ class PiZero(Module):
         assert not (use_flex_attn and not exists(flex_attention)), 'flex attention cannot be used'
         self.use_flex_attn = use_flex_attn
         self.pi05 = pi05
+        self.bidirectional_language_prefix = bidirectional_language_prefix
 
         # vit
 
@@ -1427,15 +1429,15 @@ class PiZero(Module):
         # if time-infused, sinusoidal dim should match dim_action
         # cats [action_tokens (1024), sinusoidal (1024)] -> 2048
 
-        time_embed = SinusoidalEmbed(dim, min_period = time_min_period, max_period = time_max_period)
+        in_dim = dim_action if pi05 else dim
+        time_embed = SinusoidalEmbed(in_dim, min_period = time_min_period, max_period = time_max_period)
 
         if time_infused_action_tokens:
             self.infusion_time_embed = SinusoidalEmbed(dim_action, min_period = time_min_period, max_period = time_max_period)
 
         # we can reuse to_time_cond for infusion or layer conditioning
         # for PI0, it's used for infusion
-        
-        in_dim = dim
+
         out_dim = dim_action if not layer_time_cond else dim_time_cond
         hidden_dims = (dim_time_cond,) * (time_mlp_depth - 1) if time_mlp_depth > 1 else ()
 
@@ -1699,7 +1701,7 @@ class PiZero(Module):
         folder = Path(folder)
 
         if not folder.exists():
-            download_pi0_weights(folder)
+            folder = Path(download_pi0_weights(folder))
 
         config_path = folder / 'config.json'
         weights_path = folder / 'model.safetensors'
@@ -1756,6 +1758,10 @@ class PiZero(Module):
 
         add_module(self.actions_to_pred_flow)
         return action_params
+
+    @property
+    def state_token_scale(self):
+        return self.token_scale if self.pi05 else (self.token_scale ** 2)
 
     @property
     def can_cfg(self):
@@ -2102,68 +2108,30 @@ class PiZero(Module):
         device = token_ids.device
 
         language_tokens = self.token_emb(token_ids)
-
-        # vision
-
-        if exists(visual_tokens):
-            pass
-        elif exists(self.vit):
-            assert images.ndim in {4, 5}
-            is_multiple_images = images.ndim == 5
-
-            if is_multiple_images:
-                images = rearrange(images, 'b c f h w -> b f c h w')
-                images, inverse_pack_image_frames = pack_with_inverse([images], '* c h w')
-
-            with torch.no_grad():
-                self.vit.eval()
-                visual_tokens = self.vit(images)
-
-            if is_multiple_images:
-                visual_tokens, = inverse_pack_image_frames(visual_tokens, '* n d')
-                visual_tokens = rearrange(visual_tokens, 'b f n d -> b (f n) d')
-
-        else:
-            assert images.ndim in {3, 4}, 'images must be already encoded as (batch, seq, feature dimension) or (batch, frames, seq, feature dimension)'
-            
-            if images.ndim == 4:
-                images = rearrange(images, 'b f n d -> b (f n) d')
-
-            visual_tokens = images
-
-        visual_tokens = self.maybe_to_image_tokens(visual_tokens)
-
-        if not self.pi05:
-            visual_tokens = visual_tokens / self.token_scale
-
-        # Language tokens scaled by sqrt(dim) to match reference embed_prefix
-        language_tokens = language_tokens * self.token_scale
+        visual_tokens = self._encode_visual_tokens(images, visual_tokens)
+        language_tokens = language_tokens * self.state_token_scale
 
         # concat visual rep with language
 
-        state_tokens, ps = pack([
+        state_tokens, _ = pack([
             visual_tokens,
             language_tokens,
         ], 'b * d')
 
         # rotary embeddings
+
         seq_len = size(state_tokens, '... [n] d')
         seq = torch.arange(seq_len, device = device)
         rotary_emb = self.rotary_emb(seq)
 
-        initial_state_tokens = state_tokens
-        
-        if not self.pi05:
-            state_tokens = state_tokens * self.token_scale
-        
         num_visual_tokens = size(visual_tokens, '... [nv] d')
 
         for attn, ff, _, _, _ in self.layers:
 
             state_attn_out = attn.forward_only_vision_language(
                 state_tokens,
-                num_visual_tokens = num_visual_tokens,  # Only visual tokens are bidirectional
-                is_prefix = False,   # Only bidirectional attend to visual tokens (prefix-LM attention)
+                num_visual_tokens = num_visual_tokens,
+                is_prefix = self.bidirectional_language_prefix,
                 rotary_emb = rotary_emb
             )
 
@@ -2171,14 +2139,9 @@ class PiZero(Module):
 
             state_tokens = ff(state_tokens) + state_tokens
 
-        pre_norm_state = state_tokens
         state_tokens = self.final_norm(state_tokens)
 
-        embed = state_tokens
-
-        logits = self.state_to_logits(embed)
-
-        return logits
+        return self.state_to_logits(state_tokens)
 
     def evolve(
         self,
@@ -2446,23 +2409,11 @@ class PiZero(Module):
 
         return torch.max(clipped_loss, loss).mean()
 
-    def encode_state_prefix(
+    def _encode_visual_tokens(
         self,
         images: Tensor | None,
-        token_ids: Tensor,
-        *,
-        visual_tokens: Tensor | None = None,
-        reward_tokens: Tensor | None = None,
-        task_id: Tensor | int | None = None,
-        external_states: tuple[Tensor, ...] | None = None
-    ):
-        batch_size, command_length = shape(token_ids, 'b nt')
-        device = token_ids.device
-
-        language_tokens = self.token_emb(token_ids.clamp(min = 0))
-
-        # vision
-
+        visual_tokens: Tensor | None = None
+    ) -> Tensor:
         if exists(visual_tokens):
             if is_shape(visual_tokens, 'b f n d'):
                 visual_tokens = rearrange(visual_tokens, 'b f n d -> b (f n) d')
@@ -2485,17 +2436,30 @@ class PiZero(Module):
             assert images.ndim in {3, 4}, 'images must be already encoded as (batch, seq, feature dimension) or (batch, frames, seq, feature dimension)'
             visual_tokens = rearrange(images, 'b f n d -> b (f n) d') if is_shape(images, 'b f n d') else images
 
-        visual_tokens = self.maybe_to_image_tokens(visual_tokens)
+        return self.maybe_to_image_tokens(visual_tokens)
 
-        if not self.pi05:
-            visual_tokens = visual_tokens / self.token_scale
+    def encode_state_prefix(
+        self,
+        images: Tensor | None,
+        token_ids: Tensor,
+        *,
+        visual_tokens: Tensor | None = None,
+        reward_tokens: Tensor | None = None,
+        task_id: Tensor | int | None = None,
+        external_states: tuple[Tensor, ...] | None = None
+    ):
+        batch_size, command_length = shape(token_ids, 'b nt')
+        device = token_ids.device
+
+        language_tokens = self.token_emb(token_ids.clamp(min = 0))
+        visual_tokens = self._encode_visual_tokens(images, visual_tokens)
 
         empty = visual_tokens.new_empty((batch_size, 0, self.dim))
 
         # reward, task, external states
 
         if not exists(reward_tokens) or (self.training and sample(self.reward_tokens_dropout_prob)):
-            reward_tokens = repeat(self.null_reward_token, 'd -> b 1 d', b = batch_size)
+            reward_tokens = repeat(self.null_reward_token, 'd -> b 1 d', b = batch_size) if self.reward_tokens_dropout_prob > 0. else empty
 
         if self.has_task_cond:
             if exists(task_id):
@@ -2513,7 +2477,7 @@ class PiZero(Module):
         else:
             external_state_tokens = empty
 
-        scale = self.token_scale
+        scale = self.state_token_scale
 
         prefix_tokens, inverse_pack = pack_with_inverse([
             external_state_tokens * scale,
@@ -2530,8 +2494,9 @@ class PiZero(Module):
         pre_lang_len = external_len + visual_len
         post_lang_len = prefix_len - pre_lang_len - command_length
         prefix_mask = pad_at_dim(token_ids != self.lm_pad_id, (pre_lang_len, post_lang_len), value = True)
+        bidirectional_len = pre_lang_len + (command_length if self.bidirectional_language_prefix else 0)
 
-        return prefix_tokens, inverse_pack, prefix_mask, pre_lang_len
+        return prefix_tokens, inverse_pack, prefix_mask, bidirectional_len
 
     def _build_state_mask(
         self,
@@ -2541,7 +2506,7 @@ class PiZero(Module):
         include_advantage: bool = True
     ) -> Tensor:
         command_length = size(token_ids, 'b [nt]')
-        reward_len = size(reward_tokens, 'b [n] d') if is_shape(reward_tokens, 'b n d') else 1
+        reward_len = size(reward_tokens, 'b [n] d') if is_shape(reward_tokens, 'b n d') else int(exists(reward_tokens) or self.reward_tokens_dropout_prob > 0.)
         post_lang_len = reward_len + int(self.has_task_cond) + int(include_advantage and self.can_advantage_cond)
         pre_lang_len = max(state_len - command_length - post_lang_len, 0)
         return pad_at_dim(token_ids != self.lm_pad_id, (pre_lang_len, state_len - command_length - pre_lang_len), value = True)
@@ -2646,7 +2611,7 @@ class PiZero(Module):
         seq = cat((prefix_seq, prefix_end + value_offsets), dim = -1)
         rotary_emb = rearrange(self.rotary_emb(seq), 'b n d -> b 1 n d')
 
-        state_tokens = prefix_tokens * self.token_scale if exists(prefix_tokens) else None
+        state_tokens = prefix_tokens
         cached_kv_iter = iter(default(cached_prefix_kv, []))
         prefix_kv = []
 
@@ -3094,7 +3059,7 @@ class PiZero(Module):
 
                 discrete_action_tokens = self.discrete_action_embeds(discrete_action_ids_in_pack)
 
-            post_state_tokens = cat((default(advantage_tokens, empty_token), discrete_action_tokens), dim = 1) * self.token_scale
+            post_state_tokens = cat((default(advantage_tokens, empty_token), discrete_action_tokens), dim = 1) * self.state_token_scale
             post_state_len = size(post_state_tokens, 'b [n] d')
             state_mask = pad_right_at_dim(prefix_mask, post_state_len, value = True)
 
@@ -3182,9 +3147,6 @@ class PiZero(Module):
 
         prefix_kv_iter = iter(default(prefix_kv, []))
         cached_state_key_values_iter = iter(default(cached_state_keys_values, []))
-
-        if exists(state_tokens):
-            state_tokens = state_tokens * self.token_scale
 
         if not self.pi05:
             action_tokens = action_tokens * (self.dim_action ** 0.5)

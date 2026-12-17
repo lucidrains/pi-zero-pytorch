@@ -166,6 +166,7 @@ def create_tiny_pizero():
         dim_time_cond = DIM,
         time_mlp_depth = 2,
         activation = 'gelu_pytorch_tanh',
+        bidirectional_language_prefix = True,
         action_dit_norm_all_linears = False,
         num_action_register_tokens = 0
     )
