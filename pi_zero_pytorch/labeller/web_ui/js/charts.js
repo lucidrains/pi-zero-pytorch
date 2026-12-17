@@ -6,35 +6,93 @@ const advantageChartContainer = document.getElementById('advantage-chart-contain
 const chartTooltip = document.getElementById('chart-tooltip');
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
-// Long trajectories are downsampled to a min/max envelope for rendering only;
-// tooltips and click-to-jump keep using the full-resolution points array.
-const MAX_CHART_POINTS = 200;
+const MAX_CHART_POINTS = 220;
 
-function showGlobalTooltip(e, frameIdx, value, title) {
+// Shared plot geometry aligned with `.timeline-track-wrapper` (left 44px, right 12px)
+const PLOT_LEFT = 44;
+const PLOT_RIGHT = 12;
+const PLOT_TOP = 20;
+const PLOT_BOTTOM = 10;
+
+// Registry of rendered charts so guides, playheads, and resize stay in lockstep
+const chartRegistry = new Map();
+
+export function positionTooltip(clientX, clientY, html) {
+    chartTooltip.innerHTML = html;
     chartTooltip.style.display = 'block';
-    chartTooltip.style.left = `${e.clientX + 15}px`;
-    chartTooltip.style.top = `${e.clientY - 40}px`;
-    chartTooltip.innerHTML = `<strong>Frame ${frameIdx}</strong><br/>${title}: ${value.toFixed(4)}`;
+
+    const pad = 12;
+    const rect = chartTooltip.getBoundingClientRect();
+    let left = clientX + 14;
+    let top = clientY - rect.height - 10;
+
+    if (left + rect.width > window.innerWidth - pad) {
+        left = Math.max(pad, clientX - rect.width - 14);
+    }
+    if (top < pad) {
+        top = Math.min(window.innerHeight - rect.height - pad, clientY + 16);
+    }
+
+    chartTooltip.style.left = `${Math.round(left)}px`;
+    chartTooltip.style.top = `${Math.round(top)}px`;
+}
+
+export function hideGlobalTooltip() {
+    chartTooltip.style.display = 'none';
 }
 
 function hideTooltipAndGuides() {
-    chartTooltip.style.display = 'none';
-    document.querySelectorAll('.chart-guide').forEach(g => g.style.display = 'none');
-}
-
-function syncGuides(frameIdx, width, totalFrames) {
-    const x = (frameIdx / (totalFrames - 1)) * width;
-    document.querySelectorAll('.chart-guide').forEach(g => {
-        g.setAttribute('x1', x);
-        g.setAttribute('x2', x);
-        g.style.display = 'block';
+    hideGlobalTooltip();
+    chartRegistry.forEach(entry => {
+        if (entry.guide) entry.guide.style.display = 'none';
+        if (entry.hoverDot) entry.hoverDot.style.display = 'none';
     });
 }
 
-function svgEl(tag, attrs) {
+function syncGuides(frameIdx) {
+    chartRegistry.forEach(entry => {
+        if (!entry.guide || !entry.container.classList.contains('active')) return;
+        const clamped = Math.max(0, Math.min(frameIdx, entry.numFrames - 1));
+        const x = PLOT_LEFT + ((clamped + 0.5) / entry.numFrames) * entry.plotWidth;
+        entry.guide.setAttribute('x1', x);
+        entry.guide.setAttribute('x2', x);
+        entry.guide.style.display = 'block';
+
+        const pt = entry.points[clamped];
+        if (entry.hoverDot && pt) {
+            entry.hoverDot.setAttribute('cx', pt.x);
+            entry.hoverDot.setAttribute('cy', pt.y);
+            entry.hoverDot.style.display = 'block';
+        } else if (entry.hoverDot) {
+            entry.hoverDot.style.display = 'none';
+        }
+    });
+}
+
+export function updateChartPlayheads(frameIdx) {
+    chartRegistry.forEach(entry => {
+        if (!entry.playhead || !entry.container.classList.contains('active')) return;
+        const clamped = Math.max(0, Math.min(frameIdx, entry.numFrames - 1));
+        const x = PLOT_LEFT + ((clamped + 0.5) / entry.numFrames) * entry.plotWidth;
+        entry.playhead.setAttribute('x1', x);
+        entry.playhead.setAttribute('x2', x);
+    });
+}
+
+function svgEl(tag, attrs = {}) {
     const el = document.createElementNS(SVG_NS, tag);
-    for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
+    for (const [k, v] of Object.entries(attrs)) {
+        el.setAttribute(k, String(v));
+    }
     return el;
+}
+
+function formatTick(v, range) {
+    if (range < 0.01) return v.toFixed(4);
+    if (range < 0.1) return v.toFixed(3);
+    if (Math.abs(v) >= 100) return v.toFixed(0);
+    if (Math.abs(v) >= 10) return v.toFixed(1);
+    return v.toFixed(2);
 }
 
 function envelopeIndices(points) {
@@ -44,7 +102,8 @@ function envelopeIndices(points) {
     for (let b = 0; b < MAX_CHART_POINTS; b++) {
         const from = Math.floor(b * bucket);
         const to = Math.min(points.length, Math.floor((b + 1) * bucket));
-        let minI = -1, maxI = -1;
+        let minI = -1;
+        let maxI = -1;
         for (let i = from; i < to; i++) {
             const p = points[i];
             if (!p) continue;
@@ -55,17 +114,21 @@ function envelopeIndices(points) {
         if (maxI !== -1 && maxI !== minI) renderSet.add(maxI);
     }
     for (let i = points.length - 1; i >= 0; i--) {
-        if (points[i]) { renderSet.add(i); break; }
+        if (points[i]) {
+            renderSet.add(i);
+            break;
+        }
     }
     return renderSet;
 }
 
 export function renderChart(container, data, title, type, totalLength) {
-    const validData = (data || []).filter(v => v !== null && !isNaN(v));
+    const validData = (data || []).filter(v => v !== null && !Number.isNaN(v));
     if (validData.length === 0) {
         container.innerHTML = '';
         container.classList.remove('active');
         container.style.display = 'none';
+        chartRegistry.delete(type);
         return;
     }
 
@@ -73,23 +136,26 @@ export function renderChart(container, data, title, type, totalLength) {
     container.style.display = 'block';
     container.innerHTML = `<div class="chart-title">${title}</div>`;
 
-    const min = Math.min(...validData);
-    const max = Math.max(...validData);
-    const range = max - min || 0.1;
+    let min = Math.min(...validData);
+    let max = Math.max(...validData);
+    if (Math.abs(max - min) < 1e-6) {
+        min -= 0.05;
+        max += 0.05;
+    }
+    const range = max - min;
 
-    const containerWidth = container.clientWidth || 800;
-    const width = Math.max(100, containerWidth - 80);
-    const height = container.clientHeight || 100;
+    const width = Math.max(200, container.clientWidth || 720);
+    const height = container.clientHeight || 82;
+    const plotWidth = Math.max(60, width - PLOT_LEFT - PLOT_RIGHT);
+    const plotHeight = Math.max(24, height - PLOT_TOP - PLOT_BOTTOM);
+    const numFrames = Math.max(1, (totalLength && totalLength > 0) ? totalLength : data.length);
 
-    // Map index to X against the full episode length so charts align with the timeline.
-    const denom = (totalLength && totalLength > 1) ? (totalLength - 1) : (data.length - 1 || 1);
+    const yFor = (v) => PLOT_TOP + (1 - (v - min) / range) * plotHeight;
+    const xFor = (i) => PLOT_LEFT + ((i + 0.5) / numFrames) * plotWidth;
 
     const points = data.map((v, i) => {
-        if (v === null || isNaN(v)) return null;
-        const x = (i / denom) * width;
-        const y = height - ((v - min) / range) * (height - 20) - 10;
-        if (isNaN(x) || isNaN(y)) return null;
-        return { x, y, value: v, index: i };
+        if (v === null || Number.isNaN(v)) return null;
+        return { x: xFor(i), y: yFor(v), value: v, index: i };
     });
 
     const svg = svgEl('svg', {
@@ -98,25 +164,54 @@ export function renderChart(container, data, title, type, totalLength) {
         preserveAspectRatio: 'none',
     });
 
+    // Subtle Y-axis border and bottom baseline
     svg.appendChild(svgEl('line', {
         class: 'chart-axis',
-        x1: 0, y1: height - 1, x2: width, y2: height - 1,
+        x1: PLOT_LEFT,
+        y1: height - PLOT_BOTTOM,
+        x2: width - PLOT_RIGHT,
+        y2: height - PLOT_BOTTOM,
+    }));
+    svg.appendChild(svgEl('line', {
+        class: 'chart-axis',
+        x1: PLOT_LEFT,
+        y1: PLOT_TOP - 4,
+        x2: PLOT_LEFT,
+        y2: height - PLOT_BOTTOM,
     }));
 
-    if (type === 'advantage') {
-        const zeroY = height - ((0 - min) / range) * (height - 20) - 10;
-        if (!isNaN(zeroY) && zeroY >= 0 && zeroY <= height) {
-            svg.appendChild(svgEl('line', {
-                x1: 0, y1: zeroY, x2: width, y2: zeroY,
-                stroke: 'rgba(255, 255, 255, 0.15)',
-                'stroke-dasharray': '4 4',
-            }));
-        }
+    // Y-axis ticks (max, min)
+    const maxTick = svgEl('text', {
+        class: 'chart-tick-label',
+        x: PLOT_LEFT - 5,
+        y: PLOT_TOP + 3,
+        'text-anchor': 'end',
+    });
+    maxTick.textContent = formatTick(max, range);
+    svg.appendChild(maxTick);
+
+    const minTick = svgEl('text', {
+        class: 'chart-tick-label',
+        x: PLOT_LEFT - 5,
+        y: height - PLOT_BOTTOM,
+        'text-anchor': 'end',
+    });
+    minTick.textContent = formatTick(min, range);
+    svg.appendChild(minTick);
+
+    // Zero reference line when 0 is within range
+    if (min < 0 && max > 0) {
+        const zeroY = yFor(0);
+        svg.appendChild(svgEl('line', {
+            class: 'chart-zero-line',
+            x1: PLOT_LEFT,
+            y1: zeroY,
+            x2: width - PLOT_RIGHT,
+            y2: zeroY,
+        }));
     }
 
     const renderSet = envelopeIndices(points);
-
-    // Group points into continuous segments (islands around missing values)
     const segments = [];
     let currentSegment = [];
     points.forEach((p, i) => {
@@ -129,68 +224,152 @@ export function renderChart(container, data, title, type, totalLength) {
     });
     if (currentSegment.length > 0) segments.push(currentSegment);
 
-    const color = type === 'value' ? '#4285f4' : type === 'advantage' ? '#ea4335' : '#34a853';
+    const color = type === 'value' ? '#2563eb' : type === 'advantage' ? '#dc2626' : '#0d9488';
+    const baselineY = height - PLOT_BOTTOM;
 
     segments.forEach(seg => {
-        if (seg.length < 1) return;
-        const pointsStr = seg.map(p => `${p.x},${p.y}`).join(' ');
+        if (seg.length === 0) return;
+        const pointsStr = seg.map(p => `${p.x.toFixed(2)},${p.y.toFixed(2)}`).join(' ');
 
         if (seg.length > 1) {
             const first = seg[0];
             const last = seg[seg.length - 1];
             svg.appendChild(svgEl('polyline', {
                 class: `chart-area-${type}`,
-                points: `${first.x},${height} ${pointsStr} ${last.x},${height}`,
+                points: `${first.x.toFixed(2)},${baselineY} ${pointsStr} ${last.x.toFixed(2)},${baselineY}`,
             }));
             svg.appendChild(svgEl('polyline', {
                 class: `chart-line-${type}`,
                 points: pointsStr,
             }));
-            seg.forEach(p => {
+            // Crisp data markers when point density allows
+            const stride = seg.length <= 45 ? 1 : Math.ceil(seg.length / 32);
+            for (let k = 0; k < seg.length; k += stride) {
+                const p = seg[k];
                 svg.appendChild(svgEl('circle', {
-                    class: `chart-line-${type}`,
-                    cx: p.x, cy: p.y, r: 2.5,
-                    fill: color, stroke: '#fff', 'stroke-width': 0.5,
+                    class: `chart-point-${type}`,
+                    cx: p.x.toFixed(2),
+                    cy: p.y.toFixed(2),
+                    r: seg.length <= 45 ? 2.1 : 1.7,
+                    fill: color,
+                    stroke: '#ffffff',
+                    'stroke-width': 0.75,
                 }));
-            });
+            }
         } else {
             svg.appendChild(svgEl('circle', {
-                class: `chart-line-${type}`,
-                cx: seg[0].x, cy: seg[0].y, r: 3.0,
-                fill: color, stroke: '#fff', 'stroke-width': 1,
+                class: `chart-point-${type}`,
+                cx: seg[0].x.toFixed(2),
+                cy: seg[0].y.toFixed(2),
+                r: 3,
+                fill: color,
+                stroke: '#ffffff',
+                'stroke-width': 1,
             }));
         }
     });
 
-    svg.appendChild(svgEl('line', {
+    // Current playhead indicator
+    const playheadX = xFor(Math.max(0, Math.min(state.currentTimestep, numFrames - 1)));
+    const playhead = svgEl('line', {
+        class: 'chart-playhead',
+        x1: playheadX,
+        y1: PLOT_TOP - 4,
+        x2: playheadX,
+        y2: baselineY,
+    });
+    svg.appendChild(playhead);
+
+    // Interactive hover guide and active dot
+    const guide = svgEl('line', {
         id: `${type}-guide`,
         class: 'chart-guide',
-        x1: 0, y1: 0, x2: 0, y2: height,
-    }));
+        x1: PLOT_LEFT,
+        y1: PLOT_TOP - 4,
+        x2: PLOT_LEFT,
+        y2: baselineY,
+    });
+    svg.appendChild(guide);
+
+    const hoverDot = svgEl('circle', {
+        class: 'chart-hover-dot',
+        cx: PLOT_LEFT,
+        cy: PLOT_TOP,
+        r: 3.5,
+        fill: color,
+        stroke: '#ffffff',
+        'stroke-width': 1.5,
+    });
+    svg.appendChild(hoverDot);
 
     container.appendChild(svg);
 
+    chartRegistry.set(type, {
+        container,
+        data,
+        title,
+        type,
+        totalLength,
+        points,
+        plotWidth,
+        numFrames,
+        guide,
+        playhead,
+        hoverDot,
+    });
+
     const frameAtEvent = (e) => {
         const rect = svg.getBoundingClientRect();
-        const x = e.clientX - rect.left;
-        return Math.round((x / width) * (data.length - 1));
+        if (rect.width <= 0) return 0;
+        const scaleX = width / rect.width;
+        const svgX = (e.clientX - rect.left) * scaleX;
+        const frac = (svgX - PLOT_LEFT) / plotWidth;
+        const clampedFrac = Math.max(0, Math.min(0.999999, frac));
+        return Math.min(numFrames - 1, Math.floor(clampedFrac * numFrames));
     };
 
-    svg.addEventListener('mousemove', (e) => {
+    let dragging = false;
+
+    const handleHover = (e) => {
         const frameIdx = frameAtEvent(e);
-        if (frameIdx >= 0 && frameIdx < data.length) {
+        if (frameIdx >= 0 && frameIdx < points.length) {
             const p = points[frameIdx];
+            syncGuides(frameIdx);
             if (p) {
-                showGlobalTooltip(e, frameIdx, p.value, title);
-                syncGuides(frameIdx, width, data.length);
+                positionTooltip(
+                    e.clientX,
+                    e.clientY,
+                    `<strong>T=${frameIdx}</strong><br>${title}: ${p.value.toFixed(4)}`,
+                );
+            } else {
+                hideGlobalTooltip();
             }
         }
-    });
-    svg.addEventListener('mouseleave', hideTooltipAndGuides);
-    container.onclick = (e) => {
-        const frameIdx = frameAtEvent(e);
-        if (frameIdx >= 0 && frameIdx < data.length) jumpToFrame(frameIdx);
     };
+
+    svg.addEventListener('pointerdown', (e) => {
+        dragging = true;
+        svg.setPointerCapture?.(e.pointerId);
+        const frameIdx = frameAtEvent(e);
+        jumpToFrame(frameIdx);
+        handleHover(e);
+    });
+
+    svg.addEventListener('pointermove', (e) => {
+        handleHover(e);
+        if (dragging) {
+            jumpToFrame(frameAtEvent(e));
+        }
+    });
+
+    svg.addEventListener('pointerup', (e) => {
+        dragging = false;
+        svg.releasePointerCapture?.(e.pointerId);
+    });
+
+    svg.addEventListener('pointerleave', () => {
+        if (!dragging) hideTooltipAndGuides();
+    });
 }
 
 export function renderCharts(filename) {
@@ -200,4 +379,21 @@ export function renderCharts(filename) {
 
     renderChart(valueChartContainer, info.value, 'Value', 'value', state.activeVideo.frames);
     renderChart(advantageChartContainer, info.advantages, 'Advantage', 'advantage', state.activeVideo.frames);
+}
+
+// Automatically re-render all visible charts when panel width changes
+let resizeTimer = null;
+export function initChartResizeObserver() {
+    const panel = document.querySelector('.telemetry-panel');
+    if (!panel || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(() => {
+        clearTimeout(resizeTimer);
+        resizeTimer = setTimeout(() => {
+            const entries = Array.from(chartRegistry.values());
+            entries.forEach(entry => {
+                renderChart(entry.container, entry.data, entry.title, entry.type, entry.totalLength);
+            });
+        }, 60);
+    });
+    observer.observe(panel);
 }

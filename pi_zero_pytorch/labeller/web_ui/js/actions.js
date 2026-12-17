@@ -1,7 +1,7 @@
 import { state } from './state.js';
-import { apiFetch, postJson } from './api.js';
+import { apiFetch, postJson, showSuccess } from './api.js';
 import { refreshLabels } from './labelling.js';
-import { renderTimeline } from './render.js';
+import { renderAll } from './render.js';
 
 const actionSection = document.getElementById('action-section');
 const actionControlsGrid = document.getElementById('action-controls-grid');
@@ -10,28 +10,35 @@ const saveActionBtn = document.getElementById('save-action-btn');
 
 let currentAction = null;
 let actionFetchTimer = null;
+let fetchSeq = 0;
 
-// Debounced so that rapid scrubbing across frames only triggers one network
-// request once the user settles on a timestep.
+export function hideActionEditor() {
+    clearTimeout(actionFetchTimer);
+    currentAction = null;
+    actionSection.classList.add('hidden-element');
+}
+
 export function scheduleActionFetch(filename, timestep) {
     clearTimeout(actionFetchTimer);
-    actionFetchTimer = setTimeout(() => fetchAction(filename, timestep), 150);
+    actionFetchTimer = setTimeout(() => fetchAction(filename, timestep), 100);
 }
 
 async function fetchAction(filename, timestep) {
     clearTimeout(actionFetchTimer);
+    const seq = ++fetchSeq;
     try {
-        const data = await apiFetch(`/api/video/${filename}/action/${timestep}`);
-        if (data.action) {
-            currentAction = data.action;
+        const data = await apiFetch(`/api/video/${encodeURIComponent(filename)}/action/${timestep}`);
+        if (seq !== fetchSeq) return;
+        if (Array.isArray(data.action) && data.action.length > 0) {
+            currentAction = data.action.map(Number);
             actionSection.classList.remove('hidden-element');
             actionTimestepLabel.textContent = `T=${timestep}`;
             renderActionControls();
         } else {
             actionSection.classList.add('hidden-element');
         }
-    } catch (error) {
-        actionSection.classList.add('hidden-element');
+    } catch {
+        if (seq === fetchSeq) actionSection.classList.add('hidden-element');
     }
 }
 
@@ -52,10 +59,11 @@ function renderActionControls() {
 
         const slider = document.createElement('input');
         slider.type = 'range';
-        slider.min = '-2';
-        slider.max = '2';
+        const bound = Math.max(2, Math.ceil(Math.abs(val) + 0.5));
+        slider.min = String(-bound);
+        slider.max = String(bound);
         slider.step = '0.001';
-        slider.value = val;
+        slider.value = String(val);
 
         const numInput = document.createElement('input');
         numInput.type = 'number';
@@ -64,16 +72,24 @@ function renderActionControls() {
         numInput.value = val.toFixed(4);
 
         const setValue = (v) => {
+            if (!Number.isFinite(v)) return;
             currentAction[i] = v;
-            document.getElementById(`action-val-${i}`).textContent = v.toFixed(4);
+            const readout = document.getElementById(`action-val-${i}`);
+            if (readout) readout.textContent = v.toFixed(4);
         };
+
         slider.oninput = () => {
-            numInput.value = parseFloat(slider.value).toFixed(4);
-            setValue(parseFloat(slider.value));
+            const parsed = parseFloat(slider.value);
+            if (!Number.isFinite(parsed)) return;
+            numInput.value = parsed.toFixed(4);
+            setValue(parsed);
         };
+
         numInput.oninput = () => {
-            slider.value = numInput.value;
-            setValue(parseFloat(numInput.value));
+            const parsed = parseFloat(numInput.value);
+            if (!Number.isFinite(parsed)) return;
+            slider.value = String(parsed);
+            setValue(parsed);
         };
 
         sliderRow.append(slider, numInput);
@@ -87,17 +103,21 @@ export function initActions() {
         const video = state.activeVideo;
         if (!video || !currentAction) return;
 
-        const data = await postJson(`/api/video/${video.filename}/action/${state.currentTimestep}`, {
-            filename: video.filename,
-            timestep: state.currentTimestep,
-            action: currentAction,
-        }, saveActionBtn);
+        const data = await postJson(
+            `/api/video/${encodeURIComponent(video.filename)}/action/${state.currentTimestep}`,
+            {
+                filename: video.filename,
+                timestep: state.currentTimestep,
+                action: currentAction,
+            },
+            saveActionBtn,
+        );
 
         if (data.status === 'ok') {
             await refreshLabels();
-            renderTimeline(video.frames, video.filename);
-
+            renderAll();
             saveActionBtn.textContent = 'Saved! ✓';
+            showSuccess(`Saved expert action at T=${state.currentTimestep}`);
             setTimeout(() => { saveActionBtn.textContent = 'Save Action'; }, 2000);
         }
     };

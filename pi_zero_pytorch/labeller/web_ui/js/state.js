@@ -8,10 +8,19 @@ export const state = {
     activePlayers: [],   // multiple <video> elements when num_views > 1
     currentTimestep: 0,
     recapState: null,
+    systemInfo: null,
     viewpointNames: {},
     activeFolders: [],   // RECAP folders loaded this session
+    searchQuery: '',
+    inspectorOpen: true,
+    activeValueNetwork: null,
 };
 
 export function activeLabel() {
     return state.activeVideo ? state.labels[state.activeVideo.filename] : null;
+}
+
+export function currentVideoIndex() {
+    if (!state.activeVideo) return -1;
+    return state.videos.findIndex(v => v.filename === state.activeVideo.filename);
 }

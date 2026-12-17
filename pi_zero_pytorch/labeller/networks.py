@@ -44,7 +44,7 @@ VALUE_NETWORK_CONFIGS = {
     "mock": {"dim": 8, "depth": 1, "heads": 1, "image_size": 32, "patch_size": 16},
     "small": {"dim": 64, "depth": 2, "heads": 4, "image_size": 224, "patch_size": 14},
     "medium": {"dim": 128, "depth": 4, "heads": 8, "image_size": 224, "patch_size": 14},
-    "large": {"dim": 256, "depth": 6, "heads": 8, "image_size": 224, "patch_size": 14}
+    "large": {"dim": 256, "depth": 6, "heads": 8, "image_size": 224, "patch_size": 14},
 }
 
 
@@ -68,7 +68,6 @@ class SmallPiZero(torch.nn.Module):
         self.patch_size = patch_size
         self.max_text_len = max_text_len
 
-        # minimal vit
         self.vit = SigLIP(
             image_size = image_size,
             patch_size = patch_size,
@@ -77,7 +76,6 @@ class SmallPiZero(torch.nn.Module):
             heads = heads
         )
 
-        # minimal pizero
         self.pizero = PiZero(
             dim = dim,
             num_tokens = num_tokens,
@@ -104,5 +102,35 @@ class SmallPiZero(torch.nn.Module):
 
 PI_ZERO_CONFIGS = {
     "mock": {"dim": 4, "depth": 1, "heads": 1, "image_size": 32, "patch_size": 16},
-    "small": {"dim": 16, "depth": 1, "heads": 2, "image_size": 32, "patch_size": 8}
+    "small": {"dim": 16, "depth": 1, "heads": 2, "image_size": 32, "patch_size": 8},
 }
+
+
+def describe_configs() -> dict:
+    """Return structured metadata for UI config pickers so descriptions never drift."""
+    def fmt(name: str, cfg: dict, label: str) -> dict:
+        return {
+            "id": name,
+            "label": label,
+            "dim": cfg["dim"],
+            "depth": cfg["depth"],
+            "heads": cfg["heads"],
+            "image_size": cfg["image_size"],
+            "patch_size": cfg["patch_size"],
+            "detail": f"{cfg['dim']} dim · {cfg['depth']}L · {cfg['heads']}H · {cfg['image_size']}px",
+        }
+
+    value_labels = {
+        "mock": "Mock (1-step fast)",
+        "small": "Small",
+        "medium": "Medium",
+        "large": "Large",
+    }
+    policy_labels = {
+        "mock": "Mock (1-step fast)",
+        "small": "Small π₀",
+    }
+    return {
+        "value": [fmt(k, v, value_labels.get(k, k.title())) for k, v in VALUE_NETWORK_CONFIGS.items()],
+        "policy": [fmt(k, v, policy_labels.get(k, k.title())) for k, v in PI_ZERO_CONFIGS.items()],
+    }

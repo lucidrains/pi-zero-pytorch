@@ -558,15 +558,23 @@ def attend(
 
 def create_pizero_attn_mask(
     prefix_causal_length,
-    mask: Tensor | None = None, # bool[b n]
+    mask: Tensor | None = None,      # bool[b n]
     prefix_bidirectional_length = 0,
     discretized_action_length = 0,
-    ar_mask: Tensor | None = None # int[b n] | bool[b n]
+    ar_mask: Tensor | None = None,   # int[b n] | bool[b n]
+    seg_ids: Tensor | None = None,   # int[n] | int[b n]
+    seg_rules: Tensor | None = None  # bool[s s]
 ):
-    # causal, bidirectional prefix and actions
+    # causal, bidirectional prefix and segment-masked suffix
+
+    assert not (exists(ar_mask) and exists(seg_ids)), 'pass either `ar_mask` or `seg_ids`, not both'
 
     fast_start = prefix_causal_length - discretized_action_length
-    seg = ar_mask.cumsum(dim = -1) if exists(ar_mask) else None
+    seg = seg_ids if exists(seg_ids) else (ar_mask.cumsum(dim = -1) if exists(ar_mask) else None)
+
+    if exists(seg_rules):
+        assert exists(seg), '`seg_rules` requires `ar_mask` or `seg_ids`'
+        seg_rules = torch.as_tensor(seg_rules, dtype = torch.bool, device = seg.device)
 
     def mask_fn(batch_index, head_index, query_index, key_index):
         causal_mask = query_index >= key_index
@@ -579,9 +587,10 @@ def create_pizero_attn_mask(
         )
 
         if exists(seg):
-            q_seg = seg[batch_index, query_index]
-            k_seg = seg[batch_index, key_index]
-            allow = (k_seg <= q_seg) & ((q_seg > 0) | causal_mask | is_prefix)
+            q_seg = seg[query_index] if seg.ndim == 1 else seg[batch_index, query_index]
+            k_seg = seg[key_index] if seg.ndim == 1 else seg[batch_index, key_index]
+            seg_allow = seg_rules[q_seg, k_seg] if exists(seg_rules) else (k_seg <= q_seg)
+            allow = seg_allow & ((q_seg > 0) | causal_mask | is_prefix)
         else:
             bidirectional_action = (query_index >= prefix_causal_length) & (key_index >= prefix_causal_length)
             allow = is_prefix | causal_mask | bidirectional_action
@@ -599,18 +608,20 @@ def create_pizero_attn_mask(
 def create_pizero_dense_attn_mask(
     seq_len: int,
     prefix_len: int,
-    mask: Tensor | None = None,       # bool[b n]
-    ar_mask: Tensor | None = None,    # int[b n] | bool[b n]
+    mask: Tensor | None = None,      # bool[b n]
+    ar_mask: Tensor | None = None,   # int[b n] | bool[b n]
     prefix_bidirectional_length = 0,
     discretized_action_length = 0,
+    seg_ids: Tensor | None = None,   # int[n] | int[b n]
+    seg_rules: Tensor | None = None, # bool[s s]
     q_offset = 0,
     device = None
 ):
     # dense version of create_pizero_attn_mask, true = attend
 
-    ref = default(mask, ar_mask)
+    ref = default(mask, default(ar_mask, seg_ids))
     device = default(device, ref.device if exists(ref) else None)
-    batch = size(ref, '[b] n') if exists(ref) else 1
+    batch = size(ref, '[b] n') if exists(ref) and ref.ndim == 2 else 1
 
     b_idx = rearrange(torch.arange(batch, device = device), 'b -> b 1 1 1')
     q_idx = rearrange(torch.arange(q_offset, seq_len, device = device), 'i -> 1 1 i 1')
@@ -621,7 +632,9 @@ def create_pizero_dense_attn_mask(
         mask = mask,
         prefix_bidirectional_length = prefix_bidirectional_length,
         discretized_action_length = discretized_action_length,
-        ar_mask = ar_mask
+        ar_mask = ar_mask,
+        seg_ids = seg_ids,
+        seg_rules = seg_rules
     )
 
     return mask_fn(b_idx, 0, q_idx, k_idx)
@@ -631,10 +644,12 @@ def create_pizero_flex_attn_fn(
     batch: int,
     seq_len: int,
     prefix_len: int,
-    mask: Tensor, # bool[b n]
+    mask: Tensor,                    # bool[b n]
     prefix_bidirectional_length = 0,
     discretized_action_length = 0,
-    ar_mask: Tensor | None = None, # int[b n] | bool[b n]
+    ar_mask: Tensor | None = None,   # int[b n] | bool[b n]
+    seg_ids: Tensor | None = None,   # int[n] | int[b n]
+    seg_rules: Tensor | None = None, # bool[s s]
     device = None
 ):
     assert exists(flex_attention) and exists(create_block_mask), 'flex attention is not available'
@@ -645,7 +660,9 @@ def create_pizero_flex_attn_fn(
             mask = mask,
             prefix_bidirectional_length = prefix_bidirectional_length,
             discretized_action_length = discretized_action_length,
-            ar_mask = ar_mask
+            ar_mask = ar_mask,
+            seg_ids = seg_ids,
+            seg_rules = seg_rules
         ),
         B = batch,
         H = None,
@@ -665,9 +682,11 @@ def pizero_attend(
     *,
     scale: float,
     prefix_len: int,
-    mask: Tensor | None = None,       # bool[b n]
+    mask: Tensor | None = None,      # bool[b n]
     mem_read_len = 0,
-    ar_mask: Tensor | None = None,    # int[b n] | bool[b n]
+    ar_mask: Tensor | None = None,   # int[b n] | bool[b n]
+    seg_ids: Tensor | None = None,   # int[n] | int[b n]
+    seg_rules: Tensor | None = None, # bool[s s]
     prefix_bidirectional_length = 0,
     discretized_action_length = 0,
     knowledge_insulate = False,
@@ -699,6 +718,8 @@ def pizero_attend(
             ar_mask = ar_mask,
             prefix_bidirectional_length = prefix_bidirectional_length,
             discretized_action_length = discretized_action_length,
+            seg_ids = seg_ids,
+            seg_rules = seg_rules,
             q_offset = q_offset,
             device = q.device
         )

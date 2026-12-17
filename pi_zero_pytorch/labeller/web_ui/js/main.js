@@ -3,15 +3,20 @@ import { initLabelling } from './labelling.js';
 import { initPlayerControls } from './player.js';
 import { initActions } from './actions.js';
 import { initProprio } from './proprio.js';
+import { initCarousel } from './carousel.js';
+import { initChartResizeObserver } from './charts.js';
 import { initTraining, fetchValueNetworks } from './training.js';
 import { initRecap, fetchRecapState } from './recap.js';
-import { updateUIVisibility } from './render.js';
-import { fetchData, checkConversionStatus, hideLoadingOverlay } from './data.js';
+import { initLayoutControls, updateUIVisibility } from './render.js';
+import { fetchData, fetchSystemInfo, checkConversionStatus, hideLoadingOverlay } from './data.js';
 
 hideLoadingOverlay();
 
+initLayoutControls();
 initLabelling();
 initPlayerControls();
+initCarousel();
+initChartResizeObserver();
 initActions();
 initProprio();
 initRecap();
@@ -20,10 +25,9 @@ initTraining();
 updateUIVisibility();
 
 async function initialize() {
-    await fetchRecapState();
+    await Promise.all([fetchRecapState(), fetchSystemInfo()]);
 
     if (state.recapState && state.recapState.enabled) {
-        // RECAP mode: wait for the user to load a data folder
         hideLoadingOverlay();
         updateUIVisibility();
         await fetchValueNetworks();
@@ -31,7 +35,6 @@ async function initialize() {
         return;
     }
 
-    // Standalone folder mode: poll conversion progress, then fetch data
     checkConversionStatus();
     fetchValueNetworks();
 }

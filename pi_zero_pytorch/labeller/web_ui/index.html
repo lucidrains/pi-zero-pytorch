@@ -4,259 +4,436 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Env Rollout Labeller</title>
+    <title>π₀ Trajectory Labeller</title>
     <link rel="stylesheet" href="/ui/styles.css">
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Roboto:wght@400;500;600;700&family=Roboto+Mono:wght@400;500&display=swap" rel="stylesheet">
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
 </head>
 
 <body>
-    <div id="loading-overlay" class="loading-overlay hidden-element">
-        <div class="loader-content">
-            <h1 class="logo">π0 Labeller</h1>
+    <!-- Full-screen loading / conversion overlay -->
+    <div id="loading-overlay" class="loading-overlay hidden-element" role="status" aria-live="polite">
+        <div class="loader-card">
+            <div class="loader-brand">
+                <span class="brand-mark">π₀</span>
+                <span class="brand-title">Trajectory Labeller</span>
+            </div>
             <div class="spinner"></div>
-            <p id="loading-status">Converting videos...</p>
+            <p id="loading-status" class="loader-status">Preparing trajectories…</p>
             <div class="progress-container">
                 <div id="loading-progress" class="progress-bar"></div>
             </div>
-            <p id="loading-detail" class="tiny-label"></p>
+            <p id="loading-detail" class="loader-detail"></p>
         </div>
     </div>
-    <div id="error-notification-container" class="error-notification-container"></div>
-    <div class="glass-container">
-        <header>
-            <div class="header-row header-row-1">
-                <div class="logo">π0 Labeller</div>
-                <div class="header-info">
-                    <span id="label-status-icon"></span>
-                    <span class="filename" id="current-filename">Select a video</span>
-                    <button id="reset-btn" class="btn-reset" title="Reset labelling">↺</button>
-                    <button id="step-prev-btn" class="btn-reset" title="Previous frame (←)">◀</button>
-                    <button id="step-next-btn" class="btn-reset" title="Next frame (→)">▶</button>
-                    <span class="badge" id="current-frames">0 frames</span>
-                    <span id="intervention-badge" class="badge"
-                        style="display: none; background: #a855f7; color: white;">Expert Intervention</span>
-                    <span id="current-task" class="task-badge"></span>
-                    <span id="label-time-container" class="tiny-label"></span>
+
+    <!-- Toast notification stack -->
+    <div id="error-notification-container" class="toast-container" aria-live="polite"></div>
+
+    <div class="app-shell">
+        <!-- Single-row compact studio header (52px) -->
+        <header class="app-header">
+            <div class="header-left">
+                <div class="brand">
+                    <span class="brand-mark">π₀</span>
+                    <span class="logo">Labeller</span>
                 </div>
-                <span class="keyboard-hint">Space play/pause · ← → frame · S/F label · I intervene</span>
+                <span id="mode-badge" class="pill pill-neutral">Standalone</span>
+                <span id="device-badge" class="pill pill-mono hidden-element"></span>
+                <button id="toggle-inspector-btn" class="icon-btn hidden-element" title="Toggle Inspector Panel">
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                        <rect x="3" y="3" width="18" height="18" rx="2"></rect>
+                        <line x1="15" y1="3" x2="15" y2="21"></line>
+                    </svg>
+                </button>
             </div>
 
-            <div class="header-row header-row-2">
-                <div class="action-group">
-                    <button id="calc-returns-btn" class="btn-action" title="Calculate GAE Returns">Calc Returns</button>
-                    <button id="calc-value-btn" class="btn-action" title="Estimate Values" disabled>Calc Value</button>
-                    <button id="calc-advantage-btn" class="btn-action" title="Calculate GAE Advantages">Calc
-                        Advantage</button>
+            <div class="header-center header-info">
+                <span id="label-status-icon" class="status-pill-icon"></span>
+                <span class="filename" id="current-filename">No episode selected</span>
+                <span class="pill pill-mono hidden-element" id="current-frames">0 frames</span>
+                <span id="label-time-container" class="pill pill-mono pill-accent hidden-element"></span>
+                <span id="intervention-badge" class="pill pill-violet" style="display: none;">
+                    <svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"></polygon></svg>
+                    Expert
+                </span>
+                <span id="invalidated-badge" class="pill pill-danger hidden-element">Invalidated</span>
+                <span id="current-task" class="task-badge"></span>
+            </div>
+
+            <div class="header-right">
+                <div class="action-group hidden-element" aria-label="Pipeline Calculations">
+                    <button id="calc-returns-btn" class="btn-action" title="Recalculate RECAP Returns">Returns</button>
+                    <button id="calc-value-btn" class="btn-action" title="Estimate Frame Values with Value Network">Value</button>
+                    <button id="calc-advantage-btn" class="btn-action" title="Calculate GAE Advantages">Advantage</button>
+                    <button id="calc-quantiles-btn" class="btn-action" title="Compute Continuous Advantage Quantiles across Buffer">Quantiles</button>
+                    <span id="stats-result" class="stats-result hidden-element"></span>
                 </div>
 
-                <div class="action-group-persistent">
-                    <button id="train-value-btn" class="btn-action pulse" title="Train Value Network on Returns">Train
-                        Value Network</button>
-                    <button id="export-btn" class="btn-action" title="Export labels as ZIP">Export Labels</button>
+                <div class="header-divider action-group-persistent hidden-element"></div>
+
+                <div class="action-group-persistent hidden-element">
+                    <button id="train-value-btn" class="btn-action btn-primary-inline pulse" title="Train Value Network on Labelled Returns">
+                        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                            <path d="M12 2v4M12 18v4M4.93 4.93l2.83 2.83M16.24 16.24l2.83 2.83M2 12h4M18 12h4M4.93 19.07l2.83-2.83M16.24 7.76l2.83-2.83"></path>
+                        </svg>
+                        Train Value
+                    </button>
+                    <button id="export-btn" class="btn-action" title="Export Replay Buffer &amp; Labels as ZIP">
+                        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+                            <polyline points="7 10 12 15 17 10"></polyline>
+                            <line x1="12" y1="15" x2="12" y2="3"></line>
+                        </svg>
+                        Export
+                    </button>
                 </div>
 
-                <div class="controls-wrapper">
-                    <div class="controls-row">
-                        <div class="gae-controls">
-                            <div class="control-group">
-                                <label>γ (Gamma):</label>
-                                <input type="number" id="gae-gamma-input" value="0.99" step="0.001" min="0.8" max="1.0">
-                                <input type="range" id="gae-gamma-slider" min="0.8" max="1.0" step="0.001" value="0.99">
-                            </div>
-                            <div class="control-group">
-                                <label>λ (Lambda):</label>
-                                <input type="number" id="gae-lam-input" value="0.95" step="0.001" min="0.8" max="1.0">
-                                <input type="range" id="gae-lam-slider" min="0.8" max="1.0" step="0.001" value="0.95">
-                            </div>
-                        </div>
-                        <div class="penalty-controls">
-                            <label for="fail-penalty">Penalty:</label>
-                            <input type="number" id="fail-penalty-input" value="-50" step="1">
-                            <input type="range" id="fail-penalty-slider" min="-200" max="0" value="-50">
-                        </div>
-                    </div>
-
-                    <div class="controls-row">
-                        <div class="stats-controls">
-                            <div class="stats-actions">
-                                <button id="calc-quantiles-btn" class="btn-action"
-                                    title="Compute Continuous Advantage Quantiles across Replay Buffer">Calc Quantiles</button>
-                            </div>
-                            <span id="stats-result" class="tiny-label stats-result hidden-element"></span>
-                        </div>
-                    </div>
-
-                    <div class="controls-row">
-                        <div class="invalidate-controls">
-                            <div class="control-group">
-                                <label>Cutoff:</label>
-                                <input type="number" id="invalidate-cutoff-input" value="0.0" step="0.01" min="-5.0"
-                                    max="0.0">
-                                <input type="range" id="invalidate-cutoff-slider" min="-5.0" max="0.0" step="0.01"
-                                    value="0.0">
-                            </div>
-                            <button id="invalidate-btn" class="btn-action"
-                                title="Invalidate Timesteps">Invalidate</button>
-                        </div>
-                    </div>
-                </div>
+                <button id="shortcuts-btn" class="icon-btn" title="Keyboard Shortcuts (?)">
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                        <circle cx="12" cy="12" r="10"></circle>
+                        <path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"></path>
+                        <line x1="12" y1="17" x2="12.01" y2="17"></line>
+                    </svg>
+                </button>
             </div>
         </header>
 
-        <main>
-            <div class="recap-sidebar" id="recap-sidebar" style="display: none;">
-                <h2>⚡ RECAP State</h2>
-
-
-                <!-- Generalist Status -->
-                <div class="recap-status-card">
-                    <div class="recap-status-item">
-                        <span class="recap-status-label">Generalist</span>
-                        <span id="recap-generalist-status" class="recap-status-value">Not Ready</span>
-                    </div>
-                    <button id="btn-pretrain" class="btn-recap-action">Start Pretraining</button>
+        <!-- Main studio workspace -->
+        <main class="workspace-body">
+            <!-- Column 1: RECAP Workspace Sidebar (RECAP mode only) -->
+            <aside class="recap-sidebar" id="recap-sidebar" style="display: none;">
+                <div class="panel-header">
+                    <span class="panel-title">
+                        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                            <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon>
+                        </svg>
+                        RECAP Workspace
+                    </span>
+                    <button id="recap-refresh-btn" class="icon-btn-xs" title="Refresh Workspace State">
+                        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                            <polyline points="23 4 23 10 17 10"></polyline>
+                            <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path>
+                        </svg>
+                    </button>
                 </div>
 
-                <!-- Policy Status -->
-                <div class="recap-status-card">
-                    <div class="recap-status-item">
-                        <span class="recap-status-label">Finetuned Policy</span>
-                        <span id="recap-policy-status" class="recap-status-value">Not Ready</span>
+                <div class="panel-scroll">
+                    <!-- Generalist Status Card -->
+                    <div class="recap-status-card">
+                        <div class="recap-status-item">
+                            <span class="recap-status-label">Generalist Model</span>
+                            <span id="recap-generalist-status" class="recap-status-value fail">Not Ready</span>
+                        </div>
+                        <button id="btn-pretrain" class="btn-recap-action">Start Pretraining</button>
                     </div>
-                    <button id="btn-finetune-policy" class="btn-recap-action" disabled>Fine-tune Policy Network</button>
-                    <p class="tiny-label" style="margin-top: 4px; opacity: 0.7;">Trains small π0 on continuous advantage quantiles
-                    </p>
-                </div>
 
-                <!-- Task List -->
-                <div id="recap-task-list">
-                    <!-- Tasks will be populated by JS -->
-                </div>
-
-                <!-- Value Network Selection -->
-                <div class="recap-section">
-                    <div class="section-title">Value Networks
-                        <button id="sidebar-train-btn" class="btn-recap-mini" style="margin-left: auto;">Train</button>
+                    <!-- Policy Finetune Card -->
+                    <div class="recap-status-card">
+                        <div class="recap-status-item">
+                            <span class="recap-status-label">Finetuned Policy</span>
+                            <span id="recap-policy-status" class="recap-status-value fail">Not Ready</span>
+                        </div>
+                        <button id="btn-finetune-policy" class="btn-recap-action" disabled>Fine-tune Policy Network</button>
+                        <p class="card-caption">Trains small π₀ on continuous advantage quantiles.</p>
                     </div>
-                    <div id="recap-value-networks" class="recap-value-list">
-                        <!-- Networks will be populated by JS -->
+
+                    <!-- Tasks & Iterations -->
+                    <div id="recap-task-list" class="recap-task-list"></div>
+
+                    <!-- Value Networks -->
+                    <div class="recap-section">
+                        <div class="section-title">
+                            <span>Value Networks</span>
+                            <button id="sidebar-train-btn" class="btn-recap-mini">Train</button>
+                        </div>
+                        <div id="recap-value-networks" class="recap-value-list"></div>
                     </div>
                 </div>
-            </div>
+            </aside>
 
-            <div class="sidebar">
-                <h2>Rollouts</h2>
+            <!-- Column 2: Rollouts Episode List -->
+            <aside class="sidebar" id="rollouts-sidebar">
+                <div class="panel-header">
+                    <span class="panel-title">Rollouts</span>
+                    <span id="rollout-progress-label" class="pill pill-mono pill-xs">0 / 0</span>
+                </div>
+                <div class="rollout-progress-track">
+                    <div id="rollout-progress-fill" class="rollout-progress-fill"></div>
+                </div>
+                <div class="sidebar-tools">
+                    <div class="search-box">
+                        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                            <circle cx="11" cy="11" r="8"></circle>
+                            <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+                        </svg>
+                        <input type="text" id="video-search-input" placeholder="Filter episodes…" autocomplete="off">
+                    </div>
+                </div>
                 <div id="active-folders" class="active-folders"></div>
-                <ul id="video-list">
-                    <!-- Videos will be populated here -->
-                </ul>
-            </div>
-
-            <div class="main-content">
-                <div id="frame-timeline" class="timeline-container"></div>
-                <div id="value-chart-container" class="chart-container"></div>
-                <div id="advantage-chart-container" class="chart-container"></div>
-                <div id="chart-tooltip" class="chart-tooltip"></div>
-                <div class="player-container">
-                    <div class="video-wrapper">
-                        <video id="main-player" controls>
-                            Your browser does not support the video tag.
-                        </video>
-                    </div>
+                <div class="panel-scroll">
+                    <ul id="video-list"></ul>
                 </div>
+            </aside>
 
-                <div class="carousel-container">
-                    <div class="carousel-track" id="carousel-track">
-                        <!-- Frames will be populated here -->
-                    </div>
-                </div>
-
-                <div id="proprio-section" class="proprio-section hidden-element">
-                    <div class="proprio-header">
-                        <span class="proprio-title">Joint State</span>
-                        <div class="proprio-nav">
-                            <button id="proprio-prev" class="proprio-nav-btn">◀</button>
-                            <span id="proprio-dim-label">Dim 0/0</span>
-                            <button id="proprio-next" class="proprio-nav-btn">▶</button>
+            <!-- Column 3: Center Stage (Player + Transport + Telemetry + Filmstrip) -->
+            <section class="main-content" id="main-content">
+                <!-- Empty state (dynamically updated for Standalone vs RECAP) -->
+                <div id="no-trajectories-msg" class="info-message">
+                    <div class="empty-card">
+                        <div class="empty-icon">
+                            <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                                <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path>
+                            </svg>
+                        </div>
+                        <h2 id="empty-state-title">No trajectories loaded</h2>
+                        <p id="empty-state-desc">Launch with <code>--folder &lt;path&gt;</code> to label rollout videos.</p>
+                        <div id="empty-recap-steps" class="empty-steps hidden-element">
+                            <div class="empty-step"><span class="step-num">1</span>Pretrain generalist</div>
+                            <div class="empty-step"><span class="step-num">2</span>Specialize task (SFT)</div>
+                            <div class="empty-step"><span class="step-num">3</span>Collect rollouts</div>
+                            <div class="empty-step"><span class="step-num">4</span>Click a dataset folder</div>
                         </div>
                     </div>
-                    <div id="proprio-chart-container" class="chart-container"></div>
                 </div>
 
-                <div id="action-section" class="action-section hidden-element">
-                    <div class="action-header">
-                        <span class="action-title">Action Editor</span>
-                        <div class="action-meta">
-                            <span id="action-timestep-label" class="tiny-label">T=0</span>
-                            <button id="save-action-btn" class="btn-action pulse">Save Action</button>
+                <!-- Active episode stage -->
+                <div id="episode-workspace" class="episode-workspace hidden-element">
+                    <!-- Video Cinema Stage -->
+                    <div class="player-container">
+                        <div class="video-wrapper">
+                            <video id="main-player" controls playsinline muted>
+                                Your browser does not support the video tag.
+                            </video>
                         </div>
                     </div>
-                    <div id="action-controls-grid" class="action-controls-grid">
-                        <!-- Action sliders will be injected here -->
+
+                    <!-- Synchronized Transport & Quick-Label Bar -->
+                    <div class="transport-bar">
+                        <div class="transport-left">
+                            <button id="play-pause-btn" class="transport-btn transport-btn-primary" title="Play / Pause (Space)">
+                                <svg id="icon-play" width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"></polygon></svg>
+                                <svg id="icon-pause" class="hidden-element" width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="4" width="4" height="16"></rect><rect x="14" y="4" width="4" height="16"></rect></svg>
+                            </button>
+                            <button id="step-prev-btn" class="transport-btn" title="Previous Frame (←)">
+                                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"></polyline></svg>
+                            </button>
+                            <button id="step-next-btn" class="transport-btn" title="Next Frame (→)">
+                                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"></polyline></svg>
+                            </button>
+                            <select id="playback-rate" class="rate-select" title="Playback Speed">
+                                <option value="0.25">0.25×</option>
+                                <option value="0.5">0.5×</option>
+                                <option value="1" selected>1.0×</option>
+                                <option value="2">2.0×</option>
+                            </select>
+                            <span id="frame-readout" class="frame-readout">T=0 / 0</span>
+                        </div>
+
+                        <div class="transport-right">
+                            <button id="quick-success-btn" class="quick-label-btn quick-success" title="Mark Success at current frame (S)">
+                                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"></polyline></svg>
+                                Success <kbd>S</kbd>
+                            </button>
+                            <button id="quick-fail-btn" class="quick-label-btn quick-fail" title="Mark Failure at current frame (F)">
+                                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
+                                Failure <kbd>F</kbd>
+                            </button>
+                            <button id="quick-intervene-btn" class="quick-label-btn quick-intervene" title="Mark Expert Intervention up to current frame (I)">
+                                <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"></polygon></svg>
+                                Intervene <kbd>I</kbd>
+                            </button>
+                            <button id="reset-btn" class="btn-reset" title="Reset Episode Labels (R)">
+                                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"></path><path d="M3 3v5h5"></path></svg>
+                            </button>
+                        </div>
+                    </div>
+
+                    <!-- Synchronized Timeline & Telemetry Panel -->
+                    <div class="telemetry-panel">
+                        <div class="timeline-header">
+                            <div class="timeline-title-group">
+                                <span class="telemetry-label">Timeline</span>
+                                <span id="telemetry-readout" class="telemetry-readout">Click or drag to scrub frames</span>
+                            </div>
+                            <div class="timeline-legend">
+                                <span class="legend-item"><i class="swatch swatch-success"></i>Success</span>
+                                <span class="legend-item"><i class="swatch swatch-fail"></i>Fail</span>
+                                <span class="legend-item"><i class="swatch swatch-quantile"></i>Quantile</span>
+                                <span class="legend-item"><i class="swatch swatch-expert"></i>Expert</span>
+                            </div>
+                        </div>
+
+                        <div class="timeline-track-wrapper">
+                            <div id="frame-timeline" class="timeline-container"></div>
+                            <div id="timeline-playhead" class="timeline-playhead"></div>
+                        </div>
+
+                        <div id="value-chart-container" class="chart-container"></div>
+                        <div id="advantage-chart-container" class="chart-container"></div>
+
+                        <div id="proprio-section" class="proprio-section hidden-element">
+                            <div class="proprio-header">
+                                <span class="proprio-title">Joint State (Proprioception)</span>
+                                <div class="proprio-nav">
+                                    <button id="proprio-prev" class="proprio-nav-btn" title="Previous Joint">◀</button>
+                                    <select id="proprio-dim-select" class="proprio-select" aria-label="Select Joint Dimension"></select>
+                                    <span id="proprio-dim-label">Dim 0/0</span>
+                                    <button id="proprio-next" class="proprio-nav-btn" title="Next Joint">▶</button>
+                                </div>
+                            </div>
+                            <div id="proprio-chart-container" class="chart-container"></div>
+                        </div>
+                    </div>
+
+                    <!-- Virtualized Filmstrip Carousel -->
+                    <div class="carousel-section">
+                        <div class="carousel-header">
+                            <span class="telemetry-label">Filmstrip</span>
+                            <span id="carousel-hint" class="carousel-hint">Scroll or use ← / → to inspect frames</span>
+                        </div>
+                        <div class="carousel-container" id="carousel-container">
+                            <div class="carousel-track" id="carousel-track"></div>
+                        </div>
                     </div>
                 </div>
-            </div>
+            </section>
 
-            <div class="task-sidebar">
-                <h2>Tasks</h2>
-                <div id="task-list">
-                    <!-- Tasks will be populated here -->
+            <!-- Column 4: Unified Right Inspector (Parameters, Action Editor, Tasks) -->
+            <aside class="inspector-sidebar task-sidebar" id="inspector-sidebar">
+                <div class="panel-header">
+                    <span class="panel-title">Inspector</span>
+                    <span id="active-net-pill" class="pill pill-mono pill-xs" title="Active Value Network"></span>
                 </div>
-            </div>
+
+                <div class="panel-scroll inspector-scroll">
+                    <!-- Section 1: Pipeline & GAE Parameters -->
+                    <div class="inspector-card" id="pipeline-params-card">
+                        <div class="inspector-card-title">Pipeline Parameters</div>
+
+                        <div class="param-row">
+                            <div class="param-header">
+                                <label for="fail-penalty-input">Failure Penalty</label>
+                                <input type="number" id="fail-penalty-input" value="-50" step="1" class="param-num">
+                            </div>
+                            <input type="range" id="fail-penalty-slider" min="-200" max="0" step="1" value="-50">
+                        </div>
+
+                        <div class="param-row">
+                            <div class="param-header">
+                                <label for="gae-gamma-input">γ (Discount Gamma)</label>
+                                <input type="number" id="gae-gamma-input" value="0.99" step="0.001" min="0.8" max="1.0" class="param-num">
+                            </div>
+                            <input type="range" id="gae-gamma-slider" min="0.8" max="1.0" step="0.001" value="0.99">
+                        </div>
+
+                        <div class="param-row">
+                            <div class="param-header">
+                                <label for="gae-lam-input">λ (GAE Lambda)</label>
+                                <input type="number" id="gae-lam-input" value="0.95" step="0.001" min="0.8" max="1.0" class="param-num">
+                            </div>
+                            <input type="range" id="gae-lam-slider" min="0.8" max="1.0" step="0.001" value="0.95">
+                        </div>
+
+                        <div class="param-divider"></div>
+
+                        <div class="param-row">
+                            <div class="param-header">
+                                <label for="invalidate-cutoff-input">Invalidation Cutoff</label>
+                                <input type="number" id="invalidate-cutoff-input" value="0.0" step="0.01" min="-5.0" max="5.0" class="param-num">
+                            </div>
+                            <input type="range" id="invalidate-cutoff-slider" min="-5.0" max="1.0" step="0.01" value="0.0">
+                            <button id="invalidate-btn" class="btn-inspector-action" title="Invalidate episode if any advantage is at or below cutoff">Invalidate Below Cutoff</button>
+                        </div>
+                    </div>
+
+                    <!-- Section 2: Action Editor (shown when frame actions load) -->
+                    <div id="action-section" class="inspector-card action-section hidden-element">
+                        <div class="action-header">
+                            <span class="inspector-card-title">Action Editor</span>
+                            <div class="action-meta">
+                                <span id="action-timestep-label" class="pill pill-mono pill-xs">T=0</span>
+                                <button id="save-action-btn" class="btn-action btn-primary-inline btn-xs pulse">Save Action</button>
+                            </div>
+                        </div>
+                        <div id="action-controls-grid" class="action-controls-grid"></div>
+                    </div>
+
+                    <!-- Section 3: Task Assignment -->
+                    <div class="inspector-card" id="tasks-card">
+                        <div class="inspector-card-title">Tasks</div>
+                        <div id="task-list" class="task-list"></div>
+                    </div>
+                </div>
+            </aside>
         </main>
     </div>
 
-    <!-- Training Modal -->
-    <div id="training-modal" class="modal hidden-element">
-        <div class="modal-content glass-container">
-            <h3 id="training-modal-title">Train Value Network</h3>
-            <p class="tiny-label">Select configuration and train on calculated returns.</p>
+    <!-- Global floating tooltip for charts and timeline -->
+    <div id="chart-tooltip" class="chart-tooltip"></div>
 
-            <div class="config-selection">
+    <!-- Value Network Training Modal -->
+    <div id="training-modal" class="modal hidden-element" role="dialog" aria-modal="true" aria-labelledby="training-modal-title">
+        <div class="modal-content">
+            <div class="modal-header">
+                <div>
+                    <h3 id="training-modal-title">Train Value Network</h3>
+                    <p class="modal-subtitle">Train a SigLIP + BinnedValueLayer critic on labelled returns.</p>
+                </div>
+                <button class="modal-close-btn" data-close-modal="training-modal" aria-label="Close">×</button>
+            </div>
+
+            <div id="value-config-selection" class="config-selection">
                 <div class="config-option selected" data-config="mock">
-                    <span class="config-name">Mock (Ultra Fast)</span>
-                    <span class="config-detail">16 dim, 1 depth, 2 heads, 32x32px</span>
+                    <span class="config-name">Mock (1-step fast)</span>
+                    <span class="config-detail">8 dim · 1L · 1H · 32px</span>
                 </div>
                 <div class="config-option" data-config="small">
                     <span class="config-name">Small</span>
-                    <span class="config-detail">64 dim, 2 depth, 4 heads (Extremely Small)</span>
+                    <span class="config-detail">64 dim · 2L · 4H · 224px</span>
                 </div>
                 <div class="config-option" data-config="medium">
                     <span class="config-name">Medium</span>
-                    <span class="config-detail">128 dim, 4 depth, 8 heads</span>
+                    <span class="config-detail">128 dim · 4L · 8H · 224px</span>
                 </div>
                 <div class="config-option" data-config="large">
                     <span class="config-name">Large</span>
-                    <span class="config-detail">256 dim, 6 depth, 8 heads</span>
+                    <span class="config-detail">256 dim · 6L · 8H · 224px</span>
                 </div>
             </div>
 
-            <div id="training-progress-view" class="hidden-element">
+            <div id="training-progress-view" class="training-progress-view hidden-element">
                 <div class="training-stats">
                     <div class="stat-item">
                         <span class="stat-label">Epoch</span>
-                        <span id="train-epoch">-</span>
+                        <span id="train-epoch" class="stat-val">-</span>
                     </div>
                     <div class="stat-item">
                         <span class="stat-label">Loss</span>
-                        <span id="train-loss">-</span>
+                        <span id="train-loss" class="stat-val">-</span>
                     </div>
                 </div>
+                <div id="train-sparkline" class="loss-sparkline"></div>
                 <div class="progress-container">
                     <div id="train-progress-bar" class="progress-bar"></div>
                 </div>
-                <p id="train-step-detail" class="tiny-label"></p>
+                <p id="train-step-detail" class="step-detail"></p>
             </div>
 
-            <div id="training-success-view" class="hidden-element">
-                <div class="success-icon">✓</div>
-                <h4>Training Complete!</h4>
+            <div id="training-error-view" class="training-error-view hidden-element">
+                <p id="training-error-msg"></p>
+            </div>
+
+            <div id="training-success-view" class="training-success-view hidden-element">
+                <div class="success-badge">
+                    <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"></polyline></svg>
+                </div>
+                <h4>Training Complete</h4>
                 <div class="training-summary">
-                    <p>Model: <span id="summary-config">-</span></p>
-                    <p>Epochs: <span id="summary-epochs">-</span></p>
-                    <p>Final Loss: <span id="summary-loss">-</span></p>
+                    <p><span>Model</span><strong id="summary-config">-</strong></p>
+                    <p><span>Epochs</span><strong id="summary-epochs">-</strong></p>
+                    <p><span>Final Loss</span><strong id="summary-loss">-</strong></p>
                 </div>
             </div>
 
@@ -267,53 +444,93 @@
         </div>
     </div>
 
-    <!-- Policy Training Modal -->
-    <div id="policy-training-modal" class="modal hidden-element">
-        <div class="modal-content glass-container">
-            <h3>Finetune Policy Network</h3>
-            <p class="tiny-label">Finetune policy using continuous advantage quantiles.</p>
+    <!-- Policy Finetuning Modal -->
+    <div id="policy-training-modal" class="modal hidden-element" role="dialog" aria-modal="true" aria-labelledby="policy-modal-title">
+        <div class="modal-content">
+            <div class="modal-header">
+                <div>
+                    <h3 id="policy-modal-title">Fine-tune Policy Network</h3>
+                    <p class="modal-subtitle">Fine-tune π₀ with continuous advantage-quantile conditioning.</p>
+                </div>
+                <button class="modal-close-btn" data-close-modal="policy-training-modal" aria-label="Close">×</button>
+            </div>
 
-            <div class="config-selection policy-config-selection">
+            <div id="policy-config-selection" class="config-selection policy-config-selection">
                 <div class="config-option" data-config="mock">
-                    <span class="config-name">Mock (Ultra Fast)</span>
-                    <span class="config-detail">8 dim, 1 depth, 1 heads, 32px</span>
+                    <span class="config-name">Mock (1-step fast)</span>
+                    <span class="config-detail">4 dim · 1L · 1H · 32px</span>
                 </div>
                 <div class="config-option selected" data-config="small">
-                    <span class="config-name">Small</span>
-                    <span class="config-detail">16 dim, 1 depth, 2 heads, 32px</span>
+                    <span class="config-name">Small π₀</span>
+                    <span class="config-detail">16 dim · 1L · 2H · 32px</span>
                 </div>
             </div>
 
-            <div id="policy-training-progress-view" class="hidden-element">
+            <div id="policy-training-progress-view" class="training-progress-view hidden-element">
                 <div class="training-stats">
                     <div class="stat-item">
                         <span class="stat-label">Epoch</span>
-                        <span id="policy-train-epoch">-</span>
+                        <span id="policy-train-epoch" class="stat-val">-</span>
                     </div>
                     <div class="stat-item">
                         <span class="stat-label">Loss</span>
-                        <span id="policy-train-loss">-</span>
+                        <span id="policy-train-loss" class="stat-val">-</span>
                     </div>
                 </div>
+                <div id="policy-train-sparkline" class="loss-sparkline"></div>
                 <div class="progress-container">
                     <div id="policy-train-progress-bar" class="progress-bar"></div>
                 </div>
-                <p id="policy-train-step-detail" class="tiny-label"></p>
+                <p id="policy-train-step-detail" class="step-detail"></p>
             </div>
 
-            <div id="policy-training-success-view" class="hidden-element">
-                <div class="success-icon">✓</div>
-                <h4>Finetuning Complete!</h4>
+            <div id="policy-training-error-view" class="training-error-view hidden-element">
+                <p id="policy-training-error-msg"></p>
+            </div>
+
+            <div id="policy-training-success-view" class="training-success-view hidden-element">
+                <div class="success-badge">
+                    <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"></polyline></svg>
+                </div>
+                <h4>Fine-tuning Complete</h4>
                 <div class="training-summary">
-                    <p>Model: <span id="policy-summary-config">-</span></p>
-                    <p>Epochs: <span id="policy-summary-epochs">-</span></p>
-                    <p>Final Loss: <span id="policy-summary-loss">-</span></p>
+                    <p><span>Model</span><strong id="policy-summary-config">-</strong></p>
+                    <p><span>Epochs</span><strong id="policy-summary-epochs">-</strong></p>
+                    <p><span>Final Loss</span><strong id="policy-summary-loss">-</strong></p>
                 </div>
             </div>
 
             <div class="modal-actions">
                 <button id="btn-policy-cancel-train" class="btn-secondary">Close</button>
                 <button id="btn-policy-start-train" class="btn-primary">Start Finetuning</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Keyboard Shortcuts Modal -->
+    <div id="shortcuts-modal" class="modal hidden-element" role="dialog" aria-modal="true" aria-labelledby="shortcuts-modal-title">
+        <div class="modal-content modal-content-sm">
+            <div class="modal-header">
+                <div>
+                    <h3 id="shortcuts-modal-title">Keyboard Shortcuts</h3>
+                    <p class="modal-subtitle">Navigate and label trajectories without touching the mouse.</p>
+                </div>
+                <button class="modal-close-btn" data-close-modal="shortcuts-modal" aria-label="Close">×</button>
+            </div>
+            <div class="shortcuts-grid">
+                <div class="shortcut-row"><span>Play / Pause</span><kbd>Space</kbd></div>
+                <div class="shortcut-row"><span>Previous / Next Frame</span><span><kbd>←</kbd> <kbd>→</kbd></span></div>
+                <div class="shortcut-row"><span>Jump ±10 Frames</span><span><kbd>Shift</kbd> + <kbd>←</kbd>/<kbd>→</kbd></span></div>
+                <div class="shortcut-row"><span>First / Last Frame</span><span><kbd>Home</kbd> <kbd>End</kbd></span></div>
+                <div class="shortcut-row"><span>Mark Success at Frame</span><kbd>S</kbd></div>
+                <div class="shortcut-row"><span>Mark Failure at Frame</span><kbd>F</kbd></div>
+                <div class="shortcut-row"><span>Mark Expert Intervention</span><kbd>I</kbd></div>
+                <div class="shortcut-row"><span>Reset Episode Labels</span><kbd>R</kbd></div>
+                <div class="shortcut-row"><span>Next / Previous Episode</span><span><kbd>J</kbd> <kbd>K</kbd></span></div>
+                <div class="shortcut-row"><span>Toggle Shortcuts Help</span><kbd>?</kbd></div>
+            </div>
+            <div class="modal-actions">
+                <button class="btn-secondary" data-close-modal="shortcuts-modal">Done</button>
             </div>
         </div>
     </div>

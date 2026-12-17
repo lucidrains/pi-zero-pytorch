@@ -1,9 +1,10 @@
 import { state, activeLabel } from './state.js';
-import { apiFetch, postJson } from './api.js';
-import { renderAll, renderTimeline } from './render.js';
+import { apiFetch, postJson, showSuccess } from './api.js';
+import { renderAll, renderTimeline, updateHeaderStatus } from './render.js';
 import { renderCharts } from './charts.js';
 
 const penaltyInput = document.getElementById('fail-penalty-input');
+const penaltySlider = document.getElementById('fail-penalty-slider');
 const calcReturnsBtn = document.getElementById('calc-returns-btn');
 const calcValueBtn = document.getElementById('calc-value-btn');
 const calcAdvBtn = document.getElementById('calc-advantage-btn');
@@ -14,18 +15,23 @@ const gaeLamInput = document.getElementById('gae-lam-input');
 const invalidateBtn = document.getElementById('invalidate-btn');
 const invalidateCutoffInput = document.getElementById('invalidate-cutoff-input');
 
-// Server state is authoritative: every mutation refetches labels and
-// re-renders, instead of patching client-side copies.
 export async function refreshLabels() {
     state.labels = await apiFetch('/api/labels');
 }
 
+export function applyDefaultPenalty(penalty) {
+    if (typeof penalty !== 'number' || Number.isNaN(penalty)) return;
+    penaltyInput.value = String(penalty);
+    if (penaltySlider) penaltySlider.value = String(penalty);
+}
+
 export async function labelFrame(filename, timestep, success, btn = null) {
+    const penalty = parseFloat(penaltyInput.value);
     const data = await postJson('/api/label', {
         filename,
         timestep,
         success,
-        penalty: parseFloat(penaltyInput.value),
+        penalty: Number.isFinite(penalty) ? penalty : -50.0,
     }, btn);
     if (data.status === 'ok') {
         await refreshLabels();
@@ -41,6 +47,16 @@ export async function labelIntervention(filename, timestep, btn = null) {
     }
 }
 
+export async function resetActiveEpisode(btn = null) {
+    if (!state.activeVideo) return;
+    const data = await postJson('/api/label/reset', { filename: state.activeVideo.filename }, btn || document.getElementById('reset-btn'));
+    if (data.status === 'ok') {
+        await refreshLabels();
+        renderAll();
+        showSuccess(`Reset labels for ${state.activeVideo.filename}`);
+    }
+}
+
 export async function assignTask(taskId, btn = null) {
     if (!state.activeVideo) return;
     const data = await postJson('/api/episode/task', {
@@ -49,7 +65,6 @@ export async function assignTask(taskId, btn = null) {
     }, btn);
     if (data.status === 'ok') {
         await refreshLabels();
-        // Task max duration normalizes returns, so recompute if already labelled
         const label = activeLabel();
         if (label && label.marked_timestep !== -1) {
             await calculateReturns(state.activeVideo.filename);
@@ -79,10 +94,12 @@ async function calculateValue(filename) {
 }
 
 async function calculateAdvantage(filename) {
+    const gamma = parseFloat(gaeGammaInput.value);
+    const lam = parseFloat(gaeLamInput.value);
     const data = await postJson('/api/episode/advantage/calculate', {
         filename,
-        gamma: parseFloat(gaeGammaInput.value),
-        lam: parseFloat(gaeLamInput.value),
+        gamma: Number.isFinite(gamma) ? gamma : 0.99,
+        lam: Number.isFinite(lam) ? lam : 0.95,
     }, calcAdvBtn);
     if (data.status === 'ok') {
         await refreshLabels();
@@ -91,28 +108,40 @@ async function calculateAdvantage(filename) {
 }
 
 function setupSync(input, slider) {
+    if (!input || !slider) return;
     input.oninput = () => { slider.value = input.value; };
     slider.oninput = () => { input.value = slider.value; };
 }
 
 export function initLabelling() {
-    // A default SmallValueNetwork is always initialized server-side, so value
-    // estimation is available even before any network has been trained.
     calcValueBtn.disabled = false;
 
-    setupSync(penaltyInput, document.getElementById('fail-penalty-slider'));
+    setupSync(penaltyInput, penaltySlider);
     setupSync(gaeGammaInput, document.getElementById('gae-gamma-slider'));
     setupSync(gaeLamInput, document.getElementById('gae-lam-slider'));
     setupSync(invalidateCutoffInput, document.getElementById('invalidate-cutoff-slider'));
 
-    document.getElementById('reset-btn').onclick = async () => {
-        if (!state.activeVideo) return;
-        const data = await postJson('/api/label/reset', { filename: state.activeVideo.filename }, document.getElementById('reset-btn'));
-        if (data.status === 'ok') {
-            await refreshLabels();
-            renderAll();
-        }
-    };
+    document.getElementById('reset-btn').onclick = () => resetActiveEpisode();
+
+    const quickSuccessBtn = document.getElementById('quick-success-btn');
+    const quickFailBtn = document.getElementById('quick-fail-btn');
+    const quickInterveneBtn = document.getElementById('quick-intervene-btn');
+
+    if (quickSuccessBtn) {
+        quickSuccessBtn.onclick = () => {
+            if (state.activeVideo) labelFrame(state.activeVideo.filename, state.currentTimestep, true, quickSuccessBtn);
+        };
+    }
+    if (quickFailBtn) {
+        quickFailBtn.onclick = () => {
+            if (state.activeVideo) labelFrame(state.activeVideo.filename, state.currentTimestep, false, quickFailBtn);
+        };
+    }
+    if (quickInterveneBtn) {
+        quickInterveneBtn.onclick = () => {
+            if (state.activeVideo) labelIntervention(state.activeVideo.filename, state.currentTimestep, quickInterveneBtn);
+        };
+    }
 
     calcReturnsBtn.onclick = () => {
         if (state.activeVideo) calculateReturns(state.activeVideo.filename);
@@ -125,25 +154,37 @@ export function initLabelling() {
     };
 
     calcQuantilesBtn.onclick = async () => {
-        statsResult.classList.remove('hidden-element');
-        const data = await postJson('/api/advantage/quantiles', {}, calcQuantilesBtn);
-        if (data.status === 'ok') {
-            await refreshLabels();
-            renderAll();
-            statsResult.textContent = `Quantiles (${data.count} pts)`;
+        try {
+            const data = await postJson('/api/advantage/quantiles', {}, calcQuantilesBtn);
+            if (data.status === 'ok') {
+                await refreshLabels();
+                renderAll();
+                statsResult.textContent = `Quantiles (${data.count} pts)`;
+                statsResult.classList.remove('hidden-element');
+                showSuccess(`Computed advantage quantiles (${data.count} timesteps)`);
+            }
+        } catch {
+            // Error toast handled by apiFetch
         }
     };
 
     invalidateBtn.onclick = async () => {
         if (!state.activeVideo) return;
-        const data = await postJson('/api/episode/invalidate', {
-            filename: state.activeVideo.filename,
-            cutoff: parseFloat(invalidateCutoffInput.value),
-        }, invalidateBtn);
-        if (data.status === 'ok') {
-            await refreshLabels();
-            renderTimeline(state.activeVideo.frames, state.activeVideo.filename);
-            renderCharts(state.activeVideo.filename);
+        const cutoff = parseFloat(invalidateCutoffInput.value);
+        try {
+            const data = await postJson('/api/episode/invalidate', {
+                filename: state.activeVideo.filename,
+                cutoff: Number.isFinite(cutoff) ? cutoff : 0.0,
+            }, invalidateBtn);
+            if (data.status === 'ok') {
+                await refreshLabels();
+                updateHeaderStatus(state.activeVideo.filename);
+                renderTimeline(state.activeVideo.frames, state.activeVideo.filename);
+                renderCharts(state.activeVideo.filename);
+                showSuccess(data.invalidated ? 'Episode marked as invalidated' : 'No timesteps fell below cutoff');
+            }
+        } catch {
+            // Error toast handled by apiFetch
         }
     };
 

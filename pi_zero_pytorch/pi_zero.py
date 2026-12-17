@@ -783,6 +783,16 @@ class BinnedValueLayer(Module):
 
 ValueReturn = namedtuple('ValueReturn', ('v', 'v_logits', 'q', 'q_logits', 'quantile'))
 
+# value expert one-way segment rules (0: prefix, 1: joint, 2: action, 3: v, 4: q)
+
+VALUE_ATTN_RULES = (
+    (True,  False, False, False, False), # prefix -> prefix
+    (True,  True,  False, False, False), # joint  -> prefix, joint
+    (True,  True,  True,  False, False), # action -> prefix, joint, action
+    (True,  True,  False, True,  False), # v      -> prefix, joint, v
+    (True,  True,  True,  False, True),  # q      -> prefix, joint, action, q
+)
+
 def to_quantiles(q, batch_size, device):
     if not exists(q):
         return torch.zeros((batch_size,), device = device)
@@ -1056,8 +1066,10 @@ class JointAttention(Module):
         multimodal_prefix_bidirectional_length = 0,
         rotary_emb = None,
         memories: tuple[Tensor, Tensor] | None = None,
-        mask: Tensor | None = None,    # bool[b n]
-        ar_mask: Tensor | None = None, # bool[b n]
+        mask: Tensor | None = None,      # bool[b n]
+        ar_mask: Tensor | None = None,   # bool[b n]
+        seg_ids: Tensor | None = None,   # int[n] | int[b n]
+        seg_rules: Tensor | None = None, # bool[s s]
         return_keys_values = False,
         flex_attn_fn: Callable | None = None,
         knowledge_insulate = False,
@@ -1142,6 +1154,8 @@ class JointAttention(Module):
             mask = mask,
             mem_read_len = mem_read_len,
             ar_mask = ar_mask,
+            seg_ids = seg_ids,
+            seg_rules = seg_rules,
             prefix_bidirectional_length = multimodal_prefix_bidirectional_length,
             discretized_action_length = discretized_action_length,
             knowledge_insulate = knowledge_insulate,
@@ -1600,6 +1614,7 @@ class PiZero(Module):
             self.to_value_actions = nn.Linear(dim_action_input, dim_value_expert)
             self.v_token = nn.Parameter(torch.randn(dim_value_expert) * 0.02)
             self.q_token = nn.Parameter(torch.randn(dim_value_expert) * 0.02)
+            self.register_buffer('value_attn_rules', tensor(VALUE_ATTN_RULES, dtype = torch.bool), persistent = False)
             self.final_value_norm = RMSNorm(dim_value_expert, eps = norm_eps)
             self.to_v = BinnedValueLayer(dim_value_expert, **value_expert_kwargs)
             self.to_q = BinnedValueLayer(dim_value_expert, **value_expert_kwargs)
@@ -2585,8 +2600,8 @@ class PiZero(Module):
         prefix_bidirectional_len: int = 0,
         cached_prefix_kv: list[tuple[Tensor, Tensor]] | None = None,
         actions: Tensor | None = None,
-        compute_v: bool = True,
-        compute_q: bool = True,
+        compute_v = True,
+        compute_q = True,
         knowledge_insulate: bool = False
     ):
         assert exists(prefix_tokens) ^ exists(cached_prefix_kv)
@@ -2595,29 +2610,40 @@ class PiZero(Module):
         prefix_len = size(prefix_mask, 'b [n]')
         device = joint_state.device
         with_q = exists(actions) and compute_q
+        assert compute_v or with_q, 'must compute at least one of v or q'
 
         joint_token = rearrange(self.to_value_joint_state(joint_state), 'b d -> b 1 d')
-        v_token = repeat(self.v_token, 'd -> b 1 d', b = batch_size)
-
         empty = joint_token.new_empty((batch_size, 0, self.dim_value_expert))
+
         action_tokens = self.to_value_actions(actions) if with_q else empty
+        v_token = repeat(self.v_token, 'd -> b 1 d', b = batch_size) if compute_v else empty
         q_token = repeat(self.q_token, 'd -> b 1 d', b = batch_size) if with_q else empty
 
-        value_tokens, inverse_pack = pack_with_inverse([joint_token, v_token, action_tokens, q_token], 'b * d')
+        value_tokens, inverse_pack = pack_with_inverse([joint_token, action_tokens, v_token, q_token], 'b * d')
+        action_len = size(action_tokens, 'b [n] d')
         value_len = size(value_tokens, 'b [n] d')
-        total_len = prefix_len + value_len
+        assert not with_q or action_len > 0, 'q requires non-empty actions'
 
         mask = pad_right_at_dim(prefix_mask, value_len, value = True)
 
-        # segment 1: joint + v, segment 2: actions + q
+        # one-way segment ids (0: prefix, 1: joint, 2: action, 3: v, 4: q)
 
-        ar_mask = torch.zeros((batch_size, total_len), dtype = torch.int, device = device)
-        ar_mask[:, prefix_len] = 1
+        counts = tensor((prefix_len, 1, action_len, int(compute_v), int(with_q)), dtype = torch.long, device = device)
+        seg_ids = torch.repeat_interleave(arange(5, device = device), counts)
 
-        if with_q:
-            ar_mask[:, prefix_len + 2] = 1
+        # branch-invariant rotary positions
 
-        seq = (mask.float().cumsum(dim = -1) - 1).clamp_min(0)
+        prefix_valid = prefix_mask.float()
+        prefix_seq = (prefix_valid.cumsum(dim = -1) - 1).clamp_min(0)
+        prefix_end = prefix_valid.sum(dim = -1, keepdim = True)
+
+        value_offsets = cat((
+            arange(action_len + 1, device = device, dtype = torch.float),
+            torch.ones(int(compute_v), device = device),
+            torch.full((int(with_q),), action_len + 1, device = device, dtype = torch.float)
+        ))
+
+        seq = cat((prefix_seq, prefix_end + value_offsets), dim = -1)
         rotary_emb = rearrange(self.rotary_emb(seq), 'b n d -> b 1 n d')
 
         state_tokens = prefix_tokens * self.token_scale if exists(prefix_tokens) else None
@@ -2632,7 +2658,8 @@ class PiZero(Module):
                 multimodal_prefix_bidirectional_length = prefix_bidirectional_len,
                 rotary_emb = rotary_emb,
                 mask = mask,
-                ar_mask = ar_mask,
+                seg_ids = seg_ids,
+                seg_rules = self.value_attn_rules,
                 return_keys_values = True,
                 knowledge_insulate = knowledge_insulate
             )
@@ -2646,7 +2673,7 @@ class PiZero(Module):
             value_tokens = value_tokens + value_ff(value_tokens)
 
         value_tokens = self.final_value_norm(value_tokens)
-        _, v_embed, _, q_embed = inverse_pack(value_tokens, 'b * d')
+        _, _, v_embed, q_embed = inverse_pack(value_tokens, 'b * d')
 
         v_value, v_logits = self.to_v(rearrange(v_embed, 'b 1 d -> b d'), return_value_and_logits = True) if compute_v else (None, None)
         q_value, q_logits = self.to_q(rearrange(q_embed, 'b 1 d -> b d'), return_value_and_logits = True) if with_q else (None, None)
@@ -2666,6 +2693,8 @@ class PiZero(Module):
         reward_tokens: Tensor | None = None,
         task_id: Tensor | int | None = None,
         external_states: tuple[Tensor, ...] | None = None,
+        compute_v = True,
+        compute_q = True,
         knowledge_insulate: bool = False
     ) -> ValueReturn:
         assert self.has_value_expert, '`has_value_expert` must be set to True on `PiZero`'
@@ -2685,6 +2714,8 @@ class PiZero(Module):
             prefix_tokens = prefix_tokens,
             prefix_bidirectional_len = bidirectional_len,
             actions = actions,
+            compute_v = compute_v,
+            compute_q = compute_q,
             knowledge_insulate = knowledge_insulate
         )
 

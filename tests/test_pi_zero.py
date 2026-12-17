@@ -8,6 +8,7 @@ import torch
 from pi_zero_pytorch import π0, ReplayBuffer, JoinedReplayDataset
 from einops import repeat, rearrange, einsum
 from torch_einops_utils.shape import assert_shape, size
+from pi_zero_pytorch.pi_zero import VALUE_ATTN_RULES
 from pi_zero_pytorch.attend import (
     StopGradMask,
     attend,
@@ -1368,6 +1369,67 @@ def test_triton_flash_attn_grad_mask():
     assert triton_v[:, :, :prefix_len].abs().max() == 0
 
 
+def test_value_expert_attn_mask():
+    prefix_mask = torch.tensor([
+        [True, True, True, True, True],
+        [True, True, True, False, True],
+    ])
+    prefix_len, prefix_bidir = 5, 2
+
+    # [prefix(5), joint(1), action(2), v(1), q(1)]
+    seg_ids = torch.tensor([0, 0, 0, 0, 0, 1, 2, 2, 3, 4])
+    key_mask = torch.cat((prefix_mask, torch.ones((2, 5), dtype = torch.bool)), dim = -1)
+
+    mask = create_pizero_dense_attn_mask(
+        10, prefix_len,
+        mask = key_mask,
+        prefix_bidirectional_length = prefix_bidir,
+        seg_ids = seg_ids,
+        seg_rules = VALUE_ATTN_RULES
+    )
+
+    assert_shape(mask, 'b 1 i j', b = 2, i = 10, j = 10)
+
+    expected_prefix = create_pizero_dense_attn_mask(
+        prefix_len, prefix_len,
+        mask = prefix_mask,
+        prefix_bidirectional_length = prefix_bidir
+    )
+    assert torch.equal(mask[:, :, :prefix_len, :prefix_len], expected_prefix)
+    assert not mask[:, :, :prefix_len, prefix_len:].any()
+    assert torch.equal(mask[:, 0, prefix_len:, :prefix_len], repeat(prefix_mask, 'b k -> b 5 k'))
+
+    expected_suffix = torch.tensor([
+        [True,  False, False, False, False], # joint  -> joint
+        [True,  True,  True,  False, False], # a0     -> joint, actions
+        [True,  True,  True,  False, False], # a1     -> joint, actions
+        [True,  False, False, True,  False], # v      -> joint, v
+        [True,  True,  True,  False, True],  # q      -> joint, actions, q
+    ])
+    assert torch.equal(mask[:, 0, prefix_len:, prefix_len:], repeat(expected_suffix, 'i j -> 2 i j'))
+
+    cached_mask = create_pizero_dense_attn_mask(
+        10, prefix_len,
+        mask = key_mask,
+        prefix_bidirectional_length = prefix_bidir,
+        seg_ids = seg_ids,
+        seg_rules = VALUE_ATTN_RULES,
+        q_offset = prefix_len
+    )
+    assert torch.equal(cached_mask, mask[:, :, prefix_len:, :])
+
+    # v-only and q-only slices match joint mask
+    for keep in ([0, 1, 2, 3, 4, 5, 8], [0, 1, 2, 3, 4, 5, 6, 7, 9]):
+        sub = create_pizero_dense_attn_mask(
+            len(keep), prefix_len,
+            mask = key_mask[:, keep],
+            prefix_bidirectional_length = prefix_bidir,
+            seg_ids = seg_ids[keep],
+            seg_rules = VALUE_ATTN_RULES
+        )
+        assert torch.equal(sub, mask[:, :, keep][:, :, :, keep])
+
+
 def test_pi1_value_expert_and_qgf(monkeypatch):
     from contextlib import contextmanager
 
@@ -1402,22 +1464,44 @@ def test_pi1_value_expert_and_qgf(monkeypatch):
     joint = torch.randn(2, 4)
     actions = torch.randn(2, 2, 2)
     other_actions = torch.randn(2, 2, 2) * 5. + 3.
+    longer_actions = torch.randn(2, 4, 2)
 
-    # v/q isolation and parity with plain forward
+    # v/q isolation, rotary parity, cached-prefix parity, and plain forward parity
 
     model.eval()
     model_plain.eval()
 
     with torch.no_grad():
         v_only = model.forward_value_expert(images, tokens, joint)
+        q_only = model.forward_value_expert(images, tokens, joint, actions = actions, compute_v = False)
         vq_1 = model.forward_value_expert(images, tokens, joint, actions = actions)
         vq_2 = model.forward_value_expert(images, tokens, joint, actions = other_actions)
+        vq_long = model.forward_value_expert(images, tokens, joint, actions = longer_actions)
 
-        assert v_only.q is None
-        assert v_only.quantile is None
+        assert v_only.q is None and v_only.quantile is None
+        assert q_only.v is None and q_only.quantile is None
         assert torch.allclose(v_only.v_logits, vq_1.v_logits, atol = 1e-5)
         assert torch.allclose(vq_1.v_logits, vq_2.v_logits, atol = 1e-5)
+        assert torch.allclose(v_only.v_logits, vq_long.v_logits, atol = 1e-5)
+        assert torch.allclose(q_only.q_logits, vq_1.q_logits, atol = 1e-5)
         assert not torch.allclose(vq_1.q_logits, vq_2.q_logits, atol = 1e-4)
+
+        # cached-prefix Q-only parity (exact QGF path)
+        prefix_tokens, _, prefix_mask, bidir_len = model.encode_state_prefix(images = images, token_ids = tokens)
+        vq_full, _, prefix_kv = model._forward_value_expert(
+            joint, prefix_mask,
+            prefix_tokens = prefix_tokens,
+            prefix_bidirectional_len = bidir_len,
+            actions = actions
+        )
+        q_cached, *_ = model._forward_value_expert(
+            joint, prefix_mask,
+            cached_prefix_kv = prefix_kv,
+            actions = actions,
+            compute_v = False,
+            compute_q = True
+        )
+        assert torch.allclose(q_cached.q_logits, vq_full.q_logits, atol = 1e-5)
 
         parity = dict(
             times = torch.full((2,), 0.4),
@@ -1440,16 +1524,39 @@ def test_pi1_value_expert_and_qgf(monkeypatch):
         assert torch.allclose(lang_ve, lang_plain, atol = 1e-5)
         assert torch.allclose(flow_ve, flow_plain, atol = 1e-5)
 
+    # one-way gradient isolation across all layers
+
     model.train()
 
+    captured = {}
+    hook = model.final_value_norm.register_forward_hook(lambda _m, _i, out: captured.update(value_tokens = out))
+
+    joint_req = joint.clone().requires_grad_()
     actions_req = actions.clone().requires_grad_()
-    out = model.forward_value_expert(images, tokens, joint, actions = actions_req)
+    prefix_tokens, _, prefix_mask, bidir_len = model.encode_state_prefix(images = images, token_ids = tokens)
+    out, prefix_out, _ = model._forward_value_expert(
+        joint_req, prefix_mask,
+        prefix_tokens = prefix_tokens,
+        prefix_bidirectional_len = bidir_len,
+        actions = actions_req
+    )
+    hook.remove()
 
-    v_grad, = torch.autograd.grad(out.v_logits.square().sum(), actions_req, allow_unused = True, retain_graph = True)
-    q_grad, = torch.autograd.grad(out.q_logits.square().sum(), actions_req)
+    # packed layout: [joint(1), actions(2), v(1), q(1)]
+    joint_embed = captured['value_tokens'][:, :1]
+    action_embeds = captured['value_tokens'][:, 1:3]
 
-    assert v_grad is None or v_grad.abs().max() == 0.
-    assert q_grad.abs().sum() > 0.
+    prefix_grads = torch.autograd.grad(prefix_out.square().sum(), (joint_req, actions_req, model.v_token, model.q_token), allow_unused = True, retain_graph = True)
+    joint_grads = torch.autograd.grad(joint_embed.square().sum(), (actions_req, model.v_token, model.q_token), allow_unused = True, retain_graph = True)
+    action_grads = torch.autograd.grad(action_embeds.square().sum(), (model.v_token, model.q_token), allow_unused = True, retain_graph = True)
+    v_grads = torch.autograd.grad(out.v_logits.square().sum(), (joint_req, actions_req, model.v_token, model.q_token), allow_unused = True, retain_graph = True)
+    q_grads = torch.autograd.grad(out.q_logits.square().sum(), (joint_req, actions_req, model.v_token, model.q_token), allow_unused = True)
+
+    forbidden = (*prefix_grads, *joint_grads, *action_grads, v_grads[1], v_grads[3], q_grads[2])
+    assert all(g is None or g.abs().max() == 0. for g in forbidden)
+
+    required = (v_grads[0], v_grads[2], q_grads[0], q_grads[1], q_grads[3])
+    assert all(g is not None and g.abs().sum() > 0. for g in required)
 
     # loss selection and skipping unused experts
 
@@ -1507,6 +1614,7 @@ def test_pi1_value_expert_and_qgf(monkeypatch):
     assert q_loss == 0.
     assert model.to_v.to_pred.weight.grad.abs().sum() > 0.
     assert model.to_q.to_pred.weight.grad is None
+    assert model.q_token.grad is None
 
     # q-only loss
 
@@ -1526,6 +1634,7 @@ def test_pi1_value_expert_and_qgf(monkeypatch):
     assert q_loss > 0.
     assert model.to_q.to_pred.weight.grad.abs().sum() > 0.
     assert model.to_v.to_pred.weight.grad is None
+    assert model.v_token.grad is None
 
     # on-the-fly quantile, frozen value expert
 
