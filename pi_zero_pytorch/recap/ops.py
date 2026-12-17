@@ -73,16 +73,18 @@ def calculate_advantage_stats_vectorized(
     }
 
 
-def binarize_advantages_vectorized(
+def compute_advantage_quantiles(
     advantages: np.ndarray,
-    cutoff: float = 0.0,
     expert_mask: Optional[np.ndarray] = None
 ) -> np.ndarray:
-    adv_ids = np.full(advantages.shape, -1, dtype=np.int32)
-    valid_mask = ~np.isnan(advantages)
-    adv_ids[valid_mask] = np.where(advantages[valid_mask] >= cutoff, 1, 0)
+    quantiles = np.full(advantages.shape, np.nan, dtype = np.float32)
+    valid = ~np.isnan(advantages)
+
+    if valid.any():
+        sorted_advs = np.sort(advantages[valid])
+        quantiles[valid] = np.searchsorted(sorted_advs, advantages[valid], side = 'right') / sorted_advs.size
 
     if exists(expert_mask):
-        adv_ids[expert_mask] = 1
+        quantiles[expert_mask] = 1.0
 
-    return adv_ids
+    return quantiles

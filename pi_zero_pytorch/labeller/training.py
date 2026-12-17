@@ -15,7 +15,7 @@ from .errors import ApiError
 from .networks import PI_ZERO_CONFIGS, VALUE_NETWORK_CONFIGS, SmallPiZero, SmallValueNetwork
 from .state import AppState
 from .storage import get_frame_count, get_video_path
-from .store import store
+from .store import EpisodeStore, nan_to_none, store
 
 logger = logging.getLogger(__name__)
 
@@ -156,7 +156,7 @@ def _save_value_checkpoint(state: AppState, model, config, config_name: str, num
 
 
 def train_policy_network_thread(state: AppState, config_name: str, loop: asyncio.AbstractEventLoop):
-    """Advantage-conditioned finetuning on timesteps with binarized advantages."""
+    """Finetune policy on replay-buffer advantage quantiles."""
     mock = config_name == "mock"
     has_proprio = (state.replay_buffer is not None) and ('proprio' in state.replay_buffer.data)
     proprio_dim = None
@@ -167,23 +167,25 @@ def train_policy_network_thread(state: AppState, config_name: str, loop: asyncio
             torch.zeros(1, 32, dtype=torch.long),
             torch.randn(1, 32),
             torch.randn(1, 16, 6),
-            torch.zeros(1, dtype=torch.long)
+            torch.rand(1)
         )
     else:
-        field_names = ['images', 'text', 'internal', 'actions', 'advantage_ids']
+        EpisodeStore(state).compute_advantage_quantiles(require_advantages = False)
+
+        field_names = ['images', 'text', 'internal', 'actions', 'advantage_quantiles']
         if has_proprio:
             field_names.append('proprio')
 
         columns = {name: [] for name in field_names}
         for i in range(len(state.replay_buffer)):
-            valid_mask = state.replay_buffer.data['advantage_ids'][i] != -1
+            valid_mask = ~np.isnan(state.replay_buffer.data['advantage_quantiles'][i])
             if not valid_mask.any():
                 continue
             for name in field_names:
                 columns[name].append(torch.from_numpy(state.replay_buffer.data[name][i][valid_mask]))
 
         if not columns['images']:
-            logger.warning("no binarized advantages available for policy finetuning")
+            logger.warning("no advantage quantiles available for policy finetuning")
             _stop_training(state, loop)
             return
 
@@ -207,17 +209,17 @@ def train_policy_network_thread(state: AppState, config_name: str, loop: asyncio
 
     def step_fn(batch):
         if len(batch) == 6:
-            images, text, internal, actions, adv_ids, joint_state = batch
+            images, text, internal, actions, adv_quantiles, joint_state = batch
         else:
-            images, text, internal, actions, adv_ids = batch
+            images, text, internal, actions, adv_quantiles = batch
             joint_state = internal
 
         images = _prepare_images(images, state.device, target_size)
-        text, joint_state, actions, adv_ids = (
-            t.to(state.device) for t in (text, joint_state, actions, adv_ids)
+        text, joint_state, actions, adv_quantiles = (
+            t.to(state.device) for t in (text, joint_state, actions, adv_quantiles)
         )
 
-        output = model(images, text, joint_state, actions, advantage_ids=adv_ids)
+        output = model(images, text, joint_state, actions, advantage_quantiles = adv_quantiles)
         loss = output[0] if isinstance(output, tuple) else output
 
         optimizer.zero_grad()
@@ -276,7 +278,7 @@ async def _calculate_episode_value_internal(state: AppState, episode_id: int, fi
             batch_images = _prepare_images(batch_images, state.device, target_size)
             values.extend(model(batch_images).cpu().tolist())
 
-    final_values = torch.full((size(images, '[b] ...'),), float('nan'))
+    final_values = torch.full((len(images),), float('nan'))
     final_values[:len(values)] = torch.tensor(values)
     state.replay_buffer.data['value'][episode_id] = final_values.numpy()
     state.replay_buffer.store_meta_datapoint(episode_id, 'invalidated', False)
@@ -318,18 +320,13 @@ async def calculate_episode_advantage(state: AppState, filename: str, gamma: flo
         final_advantages[:len(advantages)] = torch.tensor(advantages)
         state.replay_buffer.data['advantages'][episode_id] = final_advantages.numpy()
 
-        # RECAP conditions on binarized advantages; expert segments are always positive,
-        # regular steps stay unbinarized until a global cutoff is chosen.
-        expert_mask = state.replay_buffer.data['expert_segment'][episode_id][:num_frames]
-        adv_ids = state.replay_buffer.data['advantage_ids'][episode_id]
-        adv_ids[:num_frames][expert_mask] = 1
-        state.replay_buffer.data['advantage_ids'][episode_id] = adv_ids
-
+        EpisodeStore(state).compute_advantage_quantiles(require_advantages = False)
         state.replay_buffer.store_meta_datapoint(episode_id, 'invalidated', False)
         state.replay_buffer.flush()
 
+        adv_quantiles = nan_to_none(state.replay_buffer.data['advantage_quantiles'][episode_id].tolist())
         logger.info("calculated %d advantages for %s (episode %d)", len(advantages), filename, episode_id)
-        return {"status": "ok", "advantages": advantages, "value": values.tolist(), "advantage_ids": adv_ids.tolist()}
+        return {"status": "ok", "advantages": advantages, "value": values.tolist(), "advantage_quantiles": adv_quantiles}
     except Exception as e:
         logger.exception("advantage calculation failed for %s", filename)
         raise ApiError(str(e), status_code=500)

@@ -16,7 +16,7 @@ from .ops import (
     calculate_returns_vectorized,
     calculate_gae_vectorized,
     calculate_advantage_stats_vectorized,
-    binarize_advantages_vectorized
+    compute_advantage_quantiles
 )
 from .trainer import RecapValueTrainer, RecapPolicyTrainer
 from .env import GymRecapEnv, save_rollout_videos
@@ -114,7 +114,7 @@ class RecapSimEngine:
                         "returns": ("float", (), float("nan")),
                         "value": ("float", (), float("nan")),
                         "advantages": ("float", (), float("nan")),
-                        "advantage_ids": ("int", (), -1),
+                        "advantage_quantiles": ("float", (), float("nan")),
                         "text": ("int", (32,)),
                         "proprioception": ("float", (16,)),
                         "expert_mask": ("bool", (), False)
@@ -141,7 +141,7 @@ class RecapSimEngine:
                                 returns=float("nan"),
                                 value=float("nan"),
                                 advantages=float("nan"),
-                                advantage_ids=-1,
+                                advantage_quantiles=float("nan"),
                                 text=torch.zeros(32, dtype=torch.long),
                                 proprioception=torch.randn(16),
                                 expert_mask=False
@@ -208,6 +208,7 @@ class RecapSimEngine:
             self.replay_buffer.store_meta_datapoint(eid, "marked_timestep", torch.tensor(timestep))
             self.replay_buffer.data['value'][eid] = float('nan')
             self.replay_buffer.data['advantages'][eid] = float('nan')
+            self.replay_buffer.data['advantage_quantiles'][eid] = float('nan')
 
             ep_len = int(self.replay_buffer.meta_data["episode_lens"][eid])
             returns = calculate_returns_vectorized(marked_timestep=timestep, episode_length=ep_len)
@@ -235,6 +236,7 @@ class RecapSimEngine:
             self.replay_buffer.data["returns"][eid, :ep_len] = returns
             self.replay_buffer.data["value"][eid] = float("nan")
             self.replay_buffer.data["advantages"][eid] = float("nan")
+            self.replay_buffer.data["advantage_quantiles"][eid] = float("nan")
             self.replay_buffer.flush()
             return returns.tolist()
 
@@ -298,18 +300,12 @@ class RecapSimEngine:
             adv_arr[:num_frames] = advantages
             self.replay_buffer.data["advantages"][eid] = adv_arr
 
-            expert_mask = self.replay_buffer.data["expert_mask"][eid][:num_frames]
-            adv_ids_sub = binarize_advantages_vectorized(np.array(advantages), cutoff=0.0, expert_mask=expert_mask)
-
-            adv_ids_full = np.full((self.replay_buffer.data["advantage_ids"].shape[1],), -1, dtype=np.int32)
-            adv_ids_full[:num_frames] = adv_ids_sub
-            self.replay_buffer.data["advantage_ids"][eid] = adv_ids_full
-            self.replay_buffer.flush()
+            quantiles = self._refresh_advantage_quantiles()
 
             return {
                 "advantages": advantages,
                 "value": values_np.tolist(),
-                "advantage_ids": adv_ids_sub.tolist()
+                "advantage_quantiles": quantiles[eid, :num_frames].tolist()
             }
 
     def calculate_advantage_stats(self, quantile: float = 0.5) -> Dict[str, Any]:
@@ -325,25 +321,23 @@ class RecapSimEngine:
 
         return calculate_advantage_stats_vectorized(all_advs, quantile=quantile)
 
-    def binarize_advantages(self, cutoff: float = 0.0) -> int:
-        """Vectorized binarization of all dataset advantages."""
+    def _refresh_advantage_quantiles(self) -> np.ndarray:
+        quantiles = compute_advantage_quantiles(
+            self.replay_buffer.data["advantages"][:],
+            expert_mask = self.replay_buffer.data["expert_mask"][:]
+        )
+        self.replay_buffer.data["advantage_quantiles"][:] = quantiles
+        self.replay_buffer.flush()
+        return quantiles
+
+    def compute_advantage_quantiles(self) -> int:
+        """Precompute advantage quantiles across the replay buffer."""
         if not self.replay_buffer:
             raise ValueError("No buffer initialized")
 
-        updated = 0
         with self._lock:
-            for eid in range(len(self.video_map)):
-                ep_len = int(self.replay_buffer.meta_data["episode_lens"][eid])
-                advs = self.replay_buffer.data["advantages"][eid, :ep_len]
-                expert_mask = self.replay_buffer.data["expert_mask"][eid, :ep_len]
-
-                bin_ids = binarize_advantages_vectorized(advs, cutoff=cutoff, expert_mask=expert_mask)
-                adv_ids_full = self.replay_buffer.data["advantage_ids"][eid]
-                adv_ids_full[:ep_len] = bin_ids
-                self.replay_buffer.data["advantage_ids"][eid] = adv_ids_full
-                updated += np.sum(bin_ids != -1)
-            self.replay_buffer.flush()
-        return int(updated)
+            quantiles = self._refresh_advantage_quantiles()
+            return int(np.sum(~np.isnan(quantiles)))
 
     def train_value_network(self) -> Dict[str, float]:
         """Executes real PyTorch training loop for SmallValueNetwork."""
@@ -370,5 +364,5 @@ class RecapSimEngine:
         tokens = torch.zeros(2, 32, dtype=torch.long)
         state = torch.randn(2, 32)
         actions = torch.randn(2, 16, 6)
-        adv_ids = torch.tensor([1, 0])
-        return trainer.train_step(imgs, tokens, state, actions, adv_ids)
+        adv_quantiles = torch.tensor([1., 0.])
+        return trainer.train_step(imgs, tokens, state, actions, adv_quantiles)

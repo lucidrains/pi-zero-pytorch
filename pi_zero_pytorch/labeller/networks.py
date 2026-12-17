@@ -61,7 +61,7 @@ class SmallPiZero(torch.nn.Module):
         image_size = 32,
         patch_size = 4,
         max_text_len = 32,
-        num_advantage_tokens = 2
+        advantage_cond = True
     ):
         super().__init__()
         self.image_size = image_size
@@ -88,16 +88,16 @@ class SmallPiZero(torch.nn.Module):
             heads = heads,
             vit = self.vit,
             vit_dim = dim,
-            num_advantage_tokens = num_advantage_tokens
+            advantage_cond = advantage_cond
         )
 
-    def forward(self, images, token_ids, joint_state, actions, advantage_ids = None, **kwargs):
+    def forward(self, images, token_ids, joint_state, actions, advantage_quantiles = None, **kwargs):
         return self.pizero(
             images = images,
             token_ids = token_ids,
             joint_state = joint_state,
             actions = actions,
-            advantage_ids = advantage_ids,
+            advantage_quantiles = advantage_quantiles,
             **kwargs
         )
 

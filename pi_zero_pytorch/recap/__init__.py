@@ -10,7 +10,7 @@ from .env import BaseRecapEnv, GymRecapEnv
 from .ops import (
     calculate_returns_vectorized,
     calculate_gae_vectorized,
-    binarize_advantages_vectorized,
+    compute_advantage_quantiles,
     calculate_advantage_stats_vectorized
 )
 from .models import SmallValueNetwork, SmallPiZero
@@ -22,7 +22,7 @@ __all__ = [
     "GymRecapEnv",
     "calculate_returns_vectorized",
     "calculate_gae_vectorized",
-    "binarize_advantages_vectorized",
+    "compute_advantage_quantiles",
     "calculate_advantage_stats_vectorized",
     "SmallValueNetwork",
     "SmallPiZero",

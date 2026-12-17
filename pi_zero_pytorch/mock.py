@@ -63,7 +63,7 @@ def create_mock_replay_buffer(
             value       = 'float',
             advantages  = 'float',
             returns     = 'float',
-            advantage_ids = 'int',
+            advantage_quantiles = 'float',
             invalidated = 'bool'
         )
     )
@@ -88,7 +88,7 @@ def create_mock_replay_buffer(
                 value = randn(())
                 advantages = randn(())
                 returns = randn(())
-                advantage_ids = random.randint(0, 1)
+                advantage_quantiles = random.random()
 
                 buffer.store(
                     images = images,
@@ -101,7 +101,7 @@ def create_mock_replay_buffer(
                     value = value,
                     advantages = advantages,
                     returns = returns,
-                    advantage_ids = advantage_ids
+                    advantage_quantiles = advantage_quantiles
                 )
 
     return buffer

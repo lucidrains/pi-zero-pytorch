@@ -59,14 +59,14 @@ class RecapPolicyTrainer:
         token_ids: torch.Tensor,
         joint_state: torch.Tensor,
         actions: torch.Tensor,
-        advantage_ids: torch.Tensor
+        advantage_quantiles: torch.Tensor
     ) -> Dict[str, float]:
         self.model.train()
         images = images.to(self.device)
         token_ids = token_ids.to(self.device)
         joint_state = joint_state.to(self.device)
         actions = actions.to(self.device)
-        advantage_ids = advantage_ids.to(self.device)
+        advantage_quantiles = advantage_quantiles.float().to(self.device)
 
         self.optimizer.zero_grad()
         loss = self.model(
@@ -74,7 +74,7 @@ class RecapPolicyTrainer:
             token_ids=token_ids,
             joint_state=joint_state,
             actions=actions,
-            advantage_ids=advantage_ids
+            advantage_quantiles=advantage_quantiles
         )
         if isinstance(loss, torch.Tensor):
             loss.backward()

@@ -987,14 +987,6 @@ main {
     border-radius: 50%;
 }
 
-.advantage-indicator.pos {
-    background: var(--green);
-}
-
-.advantage-indicator.neg {
-    border: 1px solid var(--red);
-}
-
 .invalidated-indicator {
     width: 6px;
     height: 6px;

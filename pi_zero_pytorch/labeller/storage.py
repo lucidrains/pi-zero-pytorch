@@ -270,7 +270,7 @@ def init_replay_buffer(state: AppState, video_dirs: Union[List[Path], Path]):
             returns=('float', (), float('nan')),
             value=('float', (), float('nan')),
             advantages=('float', (), float('nan')),
-            advantage_ids=('int', (), -1),
+            advantage_quantiles=('float', (), float('nan')),
             expert_segment='bool'
         )
 

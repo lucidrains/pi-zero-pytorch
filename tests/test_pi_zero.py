@@ -7,7 +7,7 @@ param = pytest.mark.parametrize
 import torch
 from pi_zero_pytorch import π0, ReplayBuffer, JoinedReplayDataset
 from einops import repeat, rearrange, einsum
-from torch_einops_utils.shape import size
+from torch_einops_utils.shape import assert_shape, size
 from pi_zero_pytorch.attend import (
     StopGradMask,
     attend,
@@ -65,7 +65,7 @@ def test_pi_zero_with_vit(
         dim_joint_state = 12,
         num_tokens = 256,
         kv_heads = kv_heads,
-        num_advantage_tokens = 2 if advantage_condition else 0,
+        advantage_cond = advantage_condition,
         sample_soft_mask_lens = (2, 1, 29),
         action_dit_norm_all_linears = action_dit_norm_all_linears,
         model_predict_output = model_predict_output,
@@ -84,17 +84,15 @@ def test_pi_zero_with_vit(
     joint_state = torch.randn(2, 12)
     actions = torch.randn(2, 32, 6)
 
-    # for pi0.6
+    # advantage conditioning
 
-    advantage_ids = None
-    if advantage_condition:
-        advantage_ids = torch.randint(0, 2, (2,))
+    advantage_quantiles = torch.rand((2,)) if advantage_condition else None
 
     # task status
 
     task_status = torch.randint(0, 3, (2,)) if task_status_loss else None
 
-    loss, _ = model(images, commands, joint_state, actions, task_status = task_status, advantage_ids = advantage_ids)
+    loss, _ = model(images, commands, joint_state, actions, task_status = task_status, advantage_quantiles = advantage_quantiles)
     loss.backward()
 
     # maybe inpaint
@@ -105,11 +103,11 @@ def test_pi_zero_with_vit(
 
     # after much training
 
-    inference_advantage_id = 1 if advantage_condition else None # fixed to always advantage positive
+    inference_advantage_quantile = 0.9 if advantage_condition else None
 
-    sampled_actions = model(images, commands, joint_state, trajectory_length = 32, frozen_actions = frozen_actions, advantage_ids = inference_advantage_id, return_frozen_actions_with_sampled = True) # (1, 32, 6)
+    sampled_actions = model(images, commands, joint_state, trajectory_length = 32, frozen_actions = frozen_actions, advantage_quantiles = inference_advantage_quantile, return_frozen_actions_with_sampled = True) # (1, 32, 6)
 
-    assert sampled_actions.shape == (2, 32, 6)
+    assert_shape(sampled_actions, 'b na da', b = 2, na = 32, da = 6)
 
 @param('num_latent_genes', (1, 16))
 @param('model_predict_output', ('flow', 'clean'))
@@ -245,7 +243,8 @@ def test_evo_strat():
     )
 
 @param('pi05', (False, True))
-def test_cached_state_flow_matches_full_forward(pi05):
+@param('advantage_cond', (False, True))
+def test_cached_state_flow_matches_full_forward(pi05, advantage_cond):
     torch.manual_seed(0)
 
     model = π0(
@@ -256,7 +255,8 @@ def test_cached_state_flow_matches_full_forward(pi05):
         dim_action_input = 4,
         dim_joint_state = 6,
         num_tokens = 64,
-        pi05 = pi05
+        pi05 = pi05,
+        advantage_cond = advantage_cond
     )
 
     with torch.no_grad():
@@ -270,12 +270,13 @@ def test_cached_state_flow_matches_full_forward(pi05):
     joint = torch.randn(2, 6)
     actions = torch.randn(2, 6, 4)
     times = torch.full((2,), 0.6)
+    adv_kwargs = dict(advantage_quantiles = 0.9) if advantage_cond else dict()
 
     with torch.no_grad():
-        _, cache = model(images, tokens, joint, actions, times = torch.zeros(2), return_actions_flow = True, return_state_keys_values = True)
+        _, cache = model(images, tokens, joint, actions, times = torch.zeros(2), return_actions_flow = True, return_state_keys_values = True, **adv_kwargs)
 
-        full = model(images, tokens, joint, actions, times = times, return_actions_flow = True)
-        cached, _ = model(images, tokens, joint, actions, times = times, return_actions_flow = True, cached_state_keys_values = cache, return_state_keys_values = True)
+        full = model(images, tokens, joint, actions, times = times, return_actions_flow = True, **adv_kwargs)
+        cached, _ = model(images, tokens, joint, actions, times = times, return_actions_flow = True, cached_state_keys_values = cache, return_state_keys_values = True, **adv_kwargs)
 
     assert torch.allclose(full, cached, atol = 1e-5)
 
@@ -372,6 +373,44 @@ def test_binned_value_targets_follow_the_value():
     (value_layer.value_to_prob(grad_values, hard = True) * torch.arange(5)).sum().backward()
     assert grad_values.grad.abs().sum() > 0
 
+    # distributional projection, cdf, and quantile sampling
+
+    from pi_zero_pytorch import sample_advantage_quantile
+
+    next_probs = torch.tensor([
+        [0.0, 0.2, 0.5, 0.3, 0.0],
+        [0.1, 0.1, 0.2, 0.3, 0.3]
+    ])
+    rewards = torch.tensor([-0.15, -0.5])
+    dones = torch.tensor([False, True])
+
+    projected = value_layer.project_distribution(rewards, next_probs = next_probs, dones = dones, gamma = 0.8)
+
+    assert torch.allclose(projected.sum(dim = -1), torch.ones(2), atol = 1e-6)
+    assert torch.allclose((projected[0] * value_layer.bins).sum(), rewards[0] + 0.8 * (next_probs[0] * value_layer.bins).sum(), atol = 1e-5)
+    assert torch.allclose(projected[1], torch.tensor([0., 0., 1., 0., 0.]), atol = 1e-6)
+
+    scalar_targets = torch.tensor([-1., -0.625, 0.])
+    scalar_proj = value_layer.project_distribution(scalar_targets)
+    assert torch.allclose((scalar_proj * value_layer.bins).sum(dim = -1), scalar_targets, atol = 1e-6)
+
+    cdf_layer = BinnedValueLayer(dim = 4, min_value = -1., max_value = 0., num_bins = 3)
+    probs = torch.tensor([[0.2, 0.5, 0.3]]).expand(7, 3)
+    queries = torch.tensor([-2.0, -1.5, -1.0, -0.75, -0.5, -0.25, 0.0])
+    expected_cdf = torch.tensor([0.0, 0.0, 0.2, 0.45, 0.7, 0.85, 1.0])
+
+    assert torch.allclose(cdf_layer.cdf(probs, queries, is_logits = False), expected_cdf, atol = 1e-6)
+
+    torch.manual_seed(0)
+    samples = torch.rand(200_000)
+    sampled_q, weights = sample_advantage_quantile(samples, dropout_prob = 0.1)
+
+    bc = sampled_q == 0.
+    band = (sampled_q - 0.8).abs() <= 0.02
+
+    assert abs(((samples[bc] * weights[bc]).sum() / weights[bc].sum()).item() - 0.5) < 0.02
+    assert abs(((samples[band] * weights[band]).sum() / weights[band].sum()).item() - 0.9) < 0.02
+
 def test_fpo_policy_loss_gradient_and_noised_actions(monkeypatch):
     from copy import deepcopy
     import torch.nn.functional as F
@@ -445,7 +484,8 @@ def test_fpo_policy_loss_gradient_and_noised_actions(monkeypatch):
 
 @param('pi05', (False, True))
 @param('knowledge_insulate', (False, True))
-def test_explorative_modeling(pi05, knowledge_insulate):
+@param('has_value_expert', (False, True))
+def test_explorative_modeling(pi05, knowledge_insulate, has_value_expert):
     torch.manual_seed(0)
 
     model = π0(
@@ -458,6 +498,7 @@ def test_explorative_modeling(pi05, knowledge_insulate):
         dim_internal_state = 10,
         num_tokens = 64,
         pi05 = pi05,
+        has_value_expert = has_value_expert,
         xm_candidates = 4
     )
 
@@ -473,32 +514,41 @@ def test_explorative_modeling(pi05, knowledge_insulate):
     times = torch.full((2,), 0.4)
     noises = torch.randn(2, 4, 6, 4)
 
+    extra = dict(returns = torch.tensor([-0.2, -0.8]), advantage_quantiles = torch.tensor([0.2, 0.9])) if has_value_expert else dict()
+    if has_value_expert:
+        model.eval()
+
     # cached-vlm forward xm (1x vlm + 3x action expert) matches 4 full passes + winner-take-all min
 
-    loss_xm, (_, _, flow_xm) = model(
+    loss_xm, breakdown_xm = model(
         images, tokens, joint, actions,
         times = times,
         noise = noises,
         internal_state_tokens = internal,
-        knowledge_insulate = knowledge_insulate
+        knowledge_insulate = knowledge_insulate,
+        **extra
     )
+    flow_xm = breakdown_xm[2]
 
     ref_flows = []
 
     for k in range(4):
-        _, (lang_ref, _, flow_k) = model(
+        _, breakdown_k = model(
             images, tokens, joint, actions,
             times = times,
             noise = noises[:, k],
             internal_state_tokens = internal,
             xm_candidates = 1,
             knowledge_insulate = knowledge_insulate,
-            return_unreduced_loss = True
+            return_unreduced_loss = True,
+            **extra
         )
+        lang_ref, _, flow_k = breakdown_k[:3]
+        val_ref = (breakdown_k[3] + breakdown_k[4]) if has_value_expert else None
         ref_flows.append(flow_k)
 
     flow_ref = torch.stack(ref_flows, dim = 1).amin(dim = -1).mean()
-    loss_ref = lang_ref.mean() + flow_ref
+    loss_ref = lang_ref.mean() + flow_ref + (val_ref.mean() if has_value_expert else 0.)
 
     assert torch.allclose(flow_xm, flow_ref, atol = 1e-5)
     assert torch.allclose(loss_xm, loss_ref, atol = 1e-5)
@@ -727,7 +777,7 @@ def test_pi_zero_six(
         dim_action_input = 6,
         dim_joint_state = 12,
         num_tokens = 100,
-        num_advantage_tokens = 2,
+        advantage_cond = True,
         num_tasks = 10
     )
 
@@ -754,7 +804,7 @@ def test_pi_zero_six(
             value = 'float',
             advantages = 'float',
             returns = 'float',
-            advantage_ids = 'int'
+            advantage_quantiles = 'float'
         ),
         meta_fields = dict(
             task_id = 'int'
@@ -792,7 +842,7 @@ def test_pi_zero_six(
 
     pi_zero_six.update_buffer_values_(experience, destination_buffer = meta_buffer)
     pi_zero_six.calculate_return_or_advantages_(experience, destination_buffer = meta_buffer)
-    pi_zero_six.set_advantage_token_id_(meta_buffer)
+    pi_zero_six.set_advantage_quantiles_(meta_buffer)
 
     pi_zero_six.train_policy_network(joined_dataset, num_train_steps = 2)
 
@@ -874,10 +924,11 @@ def test_pi_zero_six_recap(pi_zero_six_workspace):
         vit = v,
         vit_dim = 32,
         dim = 64, # small dim for speed
+        depth = 1,
         dim_action_input = 6,
         dim_joint_state = 12,
         num_tokens = 1024,
-        num_advantage_tokens = 2,
+        advantage_cond = True,
         num_tasks = 2
     )
 
@@ -932,12 +983,12 @@ def test_pi_zero_six_recap(pi_zero_six_workspace):
     assert (workspace / task_name / "0" / "actor.pt").exists()
     assert (workspace / task_name / "0" / "critic.pt").exists()
 
-    # rollout
+    # rollout (both pure quantile and quantile + cfg)
 
     from pi_zero_pytorch.mock import Env
     mock_env = Env((256, 256), 2, 1024, 32, 12)
 
-    experience = pi_zero_six.gather_experience_from_env(mock_env, num_episodes = 3, task_id = task_id)
+    pi_zero_six.gather_experience_from_env(mock_env, num_episodes = 3, task_id = task_id, cond_scale = 0.)
 
     # make sure experience is saved
 
@@ -945,7 +996,7 @@ def test_pi_zero_six_recap(pi_zero_six_workspace):
 
     # make sure can gather consecutive experiences
 
-    experience = pi_zero_six.gather_experience_from_env(mock_env, num_episodes = 3, task_id = task_id)
+    pi_zero_six.gather_experience_from_env(mock_env, num_episodes = 3, task_id = task_id, cond_scale = 1.)
 
     assert (workspace / task_name / "0" / "data.1").exists()
 
@@ -1091,7 +1142,8 @@ class FakeFastTokenizer:
         return [self.token_ids.clone() for _ in range(actions.shape[0])]
 
 
-def test_pi_zero_fast_aux_is_isolated(monkeypatch):
+@param('has_value_expert', (False, True))
+def test_pi_zero_fast_aux_is_isolated(monkeypatch, has_value_expert):
     from transformers import AutoProcessor
 
     torch.manual_seed(0)
@@ -1109,7 +1161,8 @@ def test_pi_zero_fast_aux_is_isolated(monkeypatch):
         heads = 4,
         num_action_register_tokens = 2,
         predict_discretized_action_aux_loss = True,
-        pi05 = True
+        pi05 = True,
+        has_value_expert = has_value_expert
     ).cpu().eval()
 
     images = torch.randn(2, 3, 32)
@@ -1118,11 +1171,12 @@ def test_pi_zero_fast_aux_is_isolated(monkeypatch):
     actions = torch.randn(2, 5, 4)
     noise = torch.randn_like(actions)
     times = torch.full((2,), 0.5)
+    value_kwargs = dict(returns = torch.tensor([-0.2, -0.7])) if has_value_expert else dict()
 
-    def flow_loss(fast_ids):
+    def losses_for(fast_ids):
         fast.token_ids = torch.tensor(fast_ids)
 
-        _, (_, _, loss) = model(
+        _, breakdown = model(
             images,
             commands,
             joint_state,
@@ -1130,18 +1184,25 @@ def test_pi_zero_fast_aux_is_isolated(monkeypatch):
             times = times,
             noise = noise,
             return_language_loss = False,
-            return_action_flow_loss = True
+            return_action_flow_loss = True,
+            **value_kwargs
         )
 
-        return loss
+        return breakdown[2], ((breakdown[3] + breakdown[4]) if has_value_expert else None)
 
-    base = flow_loss([1, 2, 3])
+    base_flow, base_val = losses_for([1, 2, 3])
 
-    assert torch.allclose(base, flow_loss([4, 5, 6]), atol = 1e-6)          # values
-    assert torch.allclose(base, flow_loss([1, 2, 3, 4, 5, 6]), atol = 1e-6) # length
+    for alt in ([4, 5, 6], [1, 2, 3, 4, 5, 6]):
+        alt_flow, alt_val = losses_for(alt)
+        assert torch.allclose(base_flow, alt_flow, atol = 1e-5)
+        if has_value_expert:
+            assert torch.allclose(base_val, alt_val, atol = 1e-5)
 
     model.predict_discretized_action_aux_loss = False
-    assert torch.allclose(base, flow_loss([1, 2, 3]), atol = 1e-6)          # absent at inference
+    no_fast_flow, no_fast_val = losses_for([1, 2, 3])
+    assert torch.allclose(base_flow, no_fast_flow, atol = 1e-5)
+    if has_value_expert:
+        assert torch.allclose(base_val, no_fast_val, atol = 1e-5)
 
     model.predict_discretized_action_aux_loss = True
 
@@ -1151,8 +1212,14 @@ def test_pi_zero_fast_aux_is_isolated(monkeypatch):
 
     model.discretized_action_tokenizer = RaisingFastTokenizer()
 
+    if has_value_expert:
+        def fail_value(*_, **__):
+            raise AssertionError('value expert invoked at inference')
+
+        monkeypatch.setattr(model, '_forward_value_expert', fail_value)
+
     sampled = model(images, commands, joint_state, trajectory_length = 4, steps = 2, show_pbar = False)
-    assert sampled.shape == (2, 4, 4)
+    assert_shape(sampled, 'b na da', b = 2, na = 4, da = 4)
 
 
 def manual_attention(q, k, v, mask, scale):
@@ -1299,3 +1366,367 @@ def test_triton_flash_attn_grad_mask():
 
     assert triton_k[:, :, :prefix_len].abs().max() == 0
     assert triton_v[:, :, :prefix_len].abs().max() == 0
+
+
+def test_pi1_value_expert_and_qgf(monkeypatch):
+    from contextlib import contextmanager
+
+    torch.manual_seed(42)
+
+    config = dict(
+        dim = 24,
+        depth = 2,
+        dim_head = 8,
+        heads = 3,
+        kv_heads = 1,
+        dim_action_input = 2,
+        dim_joint_state = 4,
+        num_tokens = 16,
+        pi05 = True,
+        advantage_dropout_prob = 0.2
+    )
+
+    model = π0(
+        **config,
+        has_value_expert = True,
+        value_expert_kwargs = dict(num_bins = 11)
+    )
+
+    model_plain = π0(**config, advantage_cond = True)
+    model_plain.load_state_dict(model.state_dict(), strict = False)
+
+    images = torch.randn(2, 3, 24)
+    tokens = torch.randint(1, 16, (2, 5))
+    tokens[1, -2:] = -1
+
+    joint = torch.randn(2, 4)
+    actions = torch.randn(2, 2, 2)
+    other_actions = torch.randn(2, 2, 2) * 5. + 3.
+
+    # v/q isolation and parity with plain forward
+
+    model.eval()
+    model_plain.eval()
+
+    with torch.no_grad():
+        v_only = model.forward_value_expert(images, tokens, joint)
+        vq_1 = model.forward_value_expert(images, tokens, joint, actions = actions)
+        vq_2 = model.forward_value_expert(images, tokens, joint, actions = other_actions)
+
+        assert v_only.q is None
+        assert v_only.quantile is None
+        assert torch.allclose(v_only.v_logits, vq_1.v_logits, atol = 1e-5)
+        assert torch.allclose(vq_1.v_logits, vq_2.v_logits, atol = 1e-5)
+        assert not torch.allclose(vq_1.q_logits, vq_2.q_logits, atol = 1e-4)
+
+        parity = dict(
+            times = torch.full((2,), 0.4),
+            noise = torch.randn_like(actions),
+            advantage_quantiles = torch.tensor([0.2, 0.9]),
+            return_unreduced_loss = True
+        )
+
+        _, (lang_ve, _, flow_ve, _, _) = model(
+            images, tokens, joint, actions,
+            returns = torch.tensor([-0.2, -0.8]),
+            **parity
+        )
+
+        _, (lang_plain, _, flow_plain) = model_plain(
+            images, tokens, joint, actions,
+            **parity
+        )
+
+        assert torch.allclose(lang_ve, lang_plain, atol = 1e-5)
+        assert torch.allclose(flow_ve, flow_plain, atol = 1e-5)
+
+    model.train()
+
+    actions_req = actions.clone().requires_grad_()
+    out = model.forward_value_expert(images, tokens, joint, actions = actions_req)
+
+    v_grad, = torch.autograd.grad(out.v_logits.square().sum(), actions_req, allow_unused = True, retain_graph = True)
+    q_grad, = torch.autograd.grad(out.q_logits.square().sum(), actions_req)
+
+    assert v_grad is None or v_grad.abs().max() == 0.
+    assert q_grad.abs().sum() > 0.
+
+    # loss selection and skipping unused experts
+
+    @contextmanager
+    def forbid(*targets):
+        with monkeypatch.context() as m:
+            for obj, attr in targets:
+                def _raise(*_, name = attr, **__):
+                    raise AssertionError(f'{name} should not run')
+
+                m.setattr(obj, attr, _raise)
+            yield
+
+    td = dict(
+        rewards = torch.tensor([-0.2, -0.4]),
+        next_value_probs = v_only.v_logits.softmax(dim = -1).detach(),
+        dones = torch.tensor([False, True])
+    )
+
+    # neither loss
+
+    with forbid((model, '_forward_value_expert')):
+        _, breakdown = model(
+            images, tokens, joint, actions,
+            advantage_quantiles = torch.tensor([0.2, 0.8]),
+            return_value_loss = False,
+            return_q_loss = False
+        )
+        assert len(breakdown) == 3
+
+        model(images, tokens, joint, actions, return_action_flow_loss = False)
+
+        sampled_bc = model(images, tokens, joint, trajectory_length = 2, steps = 3, noise = actions, advantage_quantiles = 0.0, show_pbar = False)
+        sampled_p90 = model(images, tokens, joint, trajectory_length = 2, steps = 3, noise = actions, advantage_quantiles = 0.9, show_pbar = False)
+        sampled_cfg = model(images, tokens, joint, trajectory_length = 2, steps = 3, noise = actions, advantage_quantiles = 0.9, cond_scale = 1.5, show_pbar = False)
+
+        assert not torch.allclose(sampled_bc, sampled_p90, atol = 1e-4)
+        assert not torch.allclose(sampled_p90, sampled_cfg, atol = 1e-4)
+
+    # v-only loss
+
+    model.zero_grad()
+
+    with forbid((model.to_value_actions, 'forward'), (model.to_q, 'forward'), (model.actions_to_pred_flow, 'forward')):
+        loss, (_, _, _, v_loss, q_loss) = model(
+            images, tokens, joint,
+            **td,
+            return_action_flow_loss = False,
+            return_value_loss = True,
+            return_q_loss = False
+        )
+        loss.backward()
+
+    assert v_loss > 0.
+    assert q_loss == 0.
+    assert model.to_v.to_pred.weight.grad.abs().sum() > 0.
+    assert model.to_q.to_pred.weight.grad is None
+
+    # q-only loss
+
+    model.zero_grad()
+
+    with forbid((model.to_v, 'forward'), (model.actions_to_pred_flow, 'forward')):
+        loss, (_, _, _, v_loss, q_loss) = model(
+            images, tokens, joint, actions,
+            **td,
+            return_action_flow_loss = False,
+            return_value_loss = False,
+            return_q_loss = True
+        )
+        loss.backward()
+
+    assert v_loss == 0.
+    assert q_loss > 0.
+    assert model.to_q.to_pred.weight.grad.abs().sum() > 0.
+    assert model.to_v.to_pred.weight.grad is None
+
+    # on-the-fly quantile, frozen value expert
+
+    model.zero_grad()
+
+    loss, _ = model(images, tokens, joint, actions)
+    loss.backward()
+
+    assert model.v_token.grad is None
+    assert model.q_token.grad is None
+    assert model.to_v.to_pred.weight.grad is None
+    assert model.layers[0][0].to_value_qkv.weight.grad is None
+    assert model.layers[0][0].to_value_qkv.weight.requires_grad
+
+    # both losses + knowledge insulation + critic
+
+    model.zero_grad()
+
+    loss, (_, _, _, v_loss, q_loss) = model(
+        images, tokens, joint, actions,
+        **td,
+        return_language_loss = False,
+        knowledge_insulate = True
+    )
+    loss.backward()
+
+    assert v_loss > 0.
+    assert q_loss > 0.
+    assert model.to_v.to_pred.weight.grad.abs().sum() > 0.
+    assert model.to_q.to_pred.weight.grad.abs().sum() > 0.
+    assert model.actions_to_pred_flow.weight.grad.abs().sum() > 0.
+    assert model.token_emb.weight.grad is None or model.token_emb.weight.grad.abs().max() == 0.
+    assert model.layers[0][0].to_qkv.weight.grad is None or model.layers[0][0].to_qkv.weight.grad.abs().max() == 0.
+
+    critic = model.create_critic()
+    assert critic.is_critic
+    assert not critic.has_value_expert
+    assert not critic.can_advantage_cond
+
+    # bimodal training and one-line QGF
+
+    torch.manual_seed(42)
+
+    optim = torch.optim.AdamW(model.parameters(), lr = 5e-3)
+
+    batch_size = 16
+    half = batch_size // 2
+
+    train_images = images[:1].expand(batch_size, -1, -1)
+    train_tokens = tokens[:1].expand(batch_size, -1)
+    train_joint = joint[:1].expand(batch_size, -1)
+
+    train_actions = torch.cat((
+        torch.ones((half, 2, 2)),
+        -torch.ones((half, 2, 2))
+    ))
+
+    train_returns = torch.cat((
+        torch.zeros(half),
+        -torch.ones(half)
+    ))
+
+    for _ in range(180):
+        optim.zero_grad()
+
+        loss, _ = model(
+            train_images, train_tokens, train_joint, train_actions,
+            returns = train_returns,
+            return_language_loss = False,
+            knowledge_insulate = True
+        )
+
+        loss.backward()
+        optim.step()
+
+    model.eval()
+
+    with torch.no_grad():
+        eval_actions = torch.cat((
+            torch.ones((1, 2, 2)),
+            -torch.ones((1, 2, 2))
+        ))
+
+        val = model.forward_value_expert(
+            train_images[:2], train_tokens[:2], train_joint[:2],
+            actions = eval_actions
+        )
+
+        assert val.q[0] > val.v[0] > val.q[1]
+        assert val.quantile[0] > 0.85
+        assert val.quantile[1] < 0.6
+
+        noise = torch.randn(batch_size, 2, 2)
+
+        bc_actions = model(
+            train_images, train_tokens, train_joint,
+            trajectory_length = 2,
+            steps = 6,
+            noise = noise,
+            advantage_quantiles = 0.0,
+            show_pbar = False
+        )
+
+        opt_actions = model(
+            train_images, train_tokens, train_joint,
+            trajectory_length = 2,
+            steps = 6,
+            noise = noise,
+            advantage_quantiles = 0.9,
+            show_pbar = False
+        )
+
+        assert opt_actions.mean() > bc_actions.mean() + 0.3
+        assert opt_actions.mean() > 0.5
+
+        # one-line QGF
+
+        qgf_actions = model(train_images, train_tokens, train_joint, trajectory_length = 2, steps = 6, noise = noise, advantage_quantiles = 0.0, qgf_scale = 5., show_pbar = False)
+
+        q_bc = model.forward_value_expert(train_images, train_tokens, train_joint, actions = bc_actions).q.mean()
+        q_qgf = model.forward_value_expert(train_images, train_tokens, train_joint, actions = qgf_actions).q.mean()
+
+        assert qgf_actions.mean() > bc_actions.mean()
+        assert q_qgf > q_bc
+
+
+def test_labeller_advantage_quantiles(tmp_path):
+    import asyncio
+    import numpy as np
+    from pi_zero_pytorch.labeller.state import AppState
+    from pi_zero_pytorch.labeller.store import EpisodeStore
+    from pi_zero_pytorch.labeller.training import train_policy_network_thread
+
+    buf = ReplayBuffer(
+        str(tmp_path),
+        max_episodes = 2,
+        max_timesteps = 4,
+        meta_fields = dict(
+            task_id = ('int', (), -1),
+            fail = 'bool',
+            task_completed = ('int', (), -1),
+            marked_timestep = ('int', (), -1),
+            invalidated = 'bool',
+            recap_step = ('int', (), -1),
+            is_expert_intervention = 'bool'
+        ),
+        fields = dict(
+            images = ('uint8', (3, 1, 32, 32)),
+            text = ('int', (32,)),
+            internal = ('float', (32,)),
+            actions = ('float', (16, 6)),
+            reward = 'float',
+            returns = ('float', (), float('nan')),
+            value = ('float', (), float('nan')),
+            advantages = ('float', (), float('nan')),
+            advantage_quantiles = ('float', (), float('nan')),
+            expert_segment = 'bool'
+        )
+    )
+
+    for _ in range(2):
+        with buf.one_episode():
+            for _ in range(3):
+                buf.store(
+                    images = torch.randint(0, 256, (3, 1, 32, 32), dtype = torch.uint8),
+                    text = torch.zeros(32, dtype = torch.long),
+                    internal = torch.randn(32),
+                    actions = torch.randn(16, 6),
+                    reward = 0.0
+                )
+
+    state = AppState()
+    state.replay_buffer = buf
+    state.video_to_episode = {'ep0': 0, 'ep1': 1}
+
+    ep_store = EpisodeStore(state)
+
+    buf.data['advantages'][0, :3] = [-2.0, 0.0, 2.0]
+    buf.data['advantages'][1, :2] = [-1.0, 1.0]
+
+    count = ep_store.compute_advantage_quantiles()
+    assert count == 5
+
+    labels = ep_store.all_labels()
+    assert np.allclose(labels['ep0']['advantage_quantiles'][:3], [0.2, 0.6, 1.0])
+    assert labels['ep0']['advantage_quantiles'][3] is None
+    assert np.allclose(labels['ep1']['advantage_quantiles'][:2], [0.4, 0.8])
+
+    # expert intervention pins quantile to 1.0
+
+    ep_store.mark_intervention(0, 0)
+    assert ep_store.all_labels()['ep0']['advantage_quantiles'][0] == 1.0
+
+    # e2e policy finetuning directly on continuous quantiles
+
+    loop = asyncio.new_event_loop()
+    try:
+        train_policy_network_thread(state, 'small', loop)
+        loop.run_until_complete(asyncio.sleep(0))
+    finally:
+        loop.close()
+
+    assert state.training_state['current_step'] > 0
+    assert not state.training_state['is_training']

@@ -78,7 +78,7 @@ class SmallPiZero(nn.Module):
         heads: int = 4,
         image_size: int = 32,
         patch_size: int = 4,
-        num_advantage_tokens: int = 2
+        advantage_cond: bool = True
     ):
         super().__init__()
         self.vit = SigLIP(
@@ -98,7 +98,7 @@ class SmallPiZero(nn.Module):
             heads=heads,
             vit=self.vit,
             vit_dim=dim,
-            num_advantage_tokens=num_advantage_tokens
+            advantage_cond=advantage_cond
         )
 
     def forward(
@@ -107,7 +107,7 @@ class SmallPiZero(nn.Module):
         token_ids: torch.Tensor,
         joint_state: torch.Tensor,
         actions: torch.Tensor,
-        advantage_ids: torch.Tensor = None,
+        advantage_quantiles: torch.Tensor = None,
         **kwargs
     ):
         return self.pizero(
@@ -115,7 +115,7 @@ class SmallPiZero(nn.Module):
             token_ids=token_ids,
             joint_state=joint_state,
             actions=actions,
-            advantage_ids=advantage_ids,
+            advantage_quantiles=advantage_quantiles,
             **kwargs
         )
 

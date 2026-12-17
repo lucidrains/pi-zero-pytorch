@@ -54,6 +54,13 @@ loss.backward()
 sampled_actions = model(vision, commands, joint_state, trajectory_length = 32) # (1, 32, 6)
 ```
 
+With `has_value_expert = True`, π₁ continuous advantage conditioning and test-time [QGF](https://arxiv.org/abs/2606.11087) take two lines:
+
+```python
+loss, _ = model(vision, commands, joint_state, actions, returns = torch.tensor([0.]))
+sampled_actions = model(vision, commands, joint_state, trajectory_length = 32, advantage_quantiles = 0.9, qgf_scale = 0.05)
+```
+
 To do online learning, just wrap the model with the `EFPO` class
 
 ```python
@@ -385,6 +392,27 @@ That's it
     archivePrefix = {arXiv},
     primaryClass = {cs.LG},
     url     = {https://arxiv.org/abs/2607.27372},
+}
+```
+
+```bibtex
+@misc{physicalintelligence2026pi1,
+    title   = {$\pi_1$: Action-native pre-training for long-horizon reasoning and dexterous control},
+    author  = {Physical Intelligence},
+    year    = {2026},
+    url     = {https://www.pi.website/blog/pi1},
+}
+```
+
+```bibtex
+@misc{zhou2026qgf,
+    title   = {Test-Time Gradient Guidance of Flow Policies in Reinforcement Learning},
+    author  = {Zhiyuan Zhou and Andy Peng and Charles Xu and Qiyang Li and Jost Tobias Springenberg and Kevin Frans and Sergey Levine},
+    year    = {2026},
+    eprint  = {2606.11087},
+    archivePrefix = {arXiv},
+    primaryClass = {cs.LG},
+    url     = {https://arxiv.org/abs/2606.11087}
 }
 ```
 

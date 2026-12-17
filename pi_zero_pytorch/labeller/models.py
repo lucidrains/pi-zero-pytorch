@@ -38,15 +38,6 @@ class AdvantageCalcRequest(BaseModel):
     lam: float = 0.95
 
 
-class AdvantageStatsRequest(BaseModel):
-    percentile: float = 90.0
-
-
-class BinarizeRequest(BaseModel):
-    filename: str
-    cutoff: float
-
-
 class InvalidateRequest(BaseModel):
     filename: str
     cutoff: float = 0.0

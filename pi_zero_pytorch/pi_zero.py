@@ -14,7 +14,7 @@ from beartype.door import is_bearable
 from beartype.typing import Callable, Literal
 
 from inspect import signature
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from functools import partial, wraps
 from collections import namedtuple
 from itertools import count
@@ -25,6 +25,7 @@ from numpy import ndarray
 import torch
 import torch.nn.functional as F
 from torch import pi, nn, arange, cat, stack, tensor, as_tensor, Tensor, broadcast_tensors, is_tensor, full, from_numpy
+from torch.autograd import grad as torch_grad
 from torch.nn import Module, ModuleList
 from torch.distributions.beta import Beta
 
@@ -64,11 +65,22 @@ import json
 
 from torch_einops_utils import (
     maybe,
+    cast_tensor,
+    clamp,
+    device_dtype,
+    exclusive_cumsum,
+    frozen,
     pad_right_ndim,
+    pad_right_ndim_to,
     pad_at_dim,
     pad_left_at_dim,
+    pad_right_at_dim,
     pack_with_inverse,
     pad_sequence,
+    slice_left_at_dim,
+    slice_right_at_dim,
+    tree_map_detach,
+    uniform_like,
     and_masks,
     lens_to_mask,
     masked_mean
@@ -76,7 +88,9 @@ from torch_einops_utils import (
 
 from torch_einops_utils.shape import (
     shape,
-    size
+    size,
+    is_shape,
+    assert_shape
 )
 
 from pi_zero_pytorch.attend import (
@@ -682,6 +696,73 @@ class BinnedValueLayer(Module):
 
         return F.cross_entropy(pred, target, reduction = reduction)
 
+    def project_distribution(
+        self,
+        rewards: Tensor,                  # float[...]
+        next_probs: Tensor | None = None, # float[... bins]
+        dones: Tensor | None = None,      # bool[...] | float[...]
+        gamma: float = 0.99
+    ) -> Tensor: # float[... bins]
+        # c51 bellman projection onto bins
+
+        batch_shape = shape(rewards, '...')
+        num_bins, device = self.num_bins, rewards.device
+        dtype = next_probs.dtype if exists(next_probs) else (rewards.dtype if rewards.is_floating_point() else self.bins.dtype)
+        bins = self.bins.to(device = device, dtype = dtype)
+
+        if num_bins == 1:
+            return torch.ones((*batch_shape, 1), **device_dtype(bins))
+
+        v_min, v_max = bins[0], bins[-1]
+        delta = (v_max - v_min) / (num_bins - 1)
+        rewards = rearrange(rewards.to(dtype), '... -> ... 1')
+
+        if exists(next_probs):
+            not_done = rearrange((~dones.bool()).to(dtype), '... -> ... 1') if exists(dones) else 1.
+            atoms = rewards + gamma * not_done * bins
+            probs = next_probs
+        else:
+            atoms = rewards
+            probs = torch.ones_like(rewards)
+
+        pos = clamp((clamp(atoms, v_min, v_max) - v_min) / delta, 0., num_bins - 1)
+        lower = pos.floor().long()
+        upper = clamp(lower + 1, hi = num_bins - 1)
+
+        weight_upper = pos - lower.to(dtype)
+        weight_lower = 1. - weight_upper
+
+        projected = torch.zeros((*batch_shape, num_bins), **device_dtype(bins))
+        projected.scatter_add_(-1, lower, probs * weight_lower)
+        projected.scatter_add_(-1, upper, probs * weight_upper)
+        return projected
+
+    def cdf(
+        self,
+        logits_or_probs: Tensor, # float[... bins]
+        values: Tensor,          # float[...]
+        is_logits: bool = True
+    ) -> Tensor: # float[...] in [0, 1]
+        # piecewise-linear cdf
+
+        probs = logits_or_probs.softmax(dim = -1) if is_logits else logits_or_probs
+
+        if self.num_bins == 1:
+            return torch.ones_like(values, dtype = probs.dtype)
+
+        bins = self.bins.to(probs)
+        delta = (bins[-1] - bins[0]) / (self.num_bins - 1)
+
+        pos = clamp((values.to(probs.dtype) - (bins[0] - delta)) / delta, 0., self.num_bins)
+        bin_idx = clamp(pos.floor().long(), hi = self.num_bins - 1)
+        frac = clamp(pos - bin_idx.to(probs.dtype), 0., 1.)
+
+        cdf_left = exclusive_cumsum(probs, dim = -1)
+        prob_at_bin = einx.get_at('... [bins], ... -> ...', probs, bin_idx)
+        cdf_at_bin = einx.get_at('... [bins], ... -> ...', cdf_left, bin_idx)
+
+        return clamp(cdf_at_bin + frac * prob_at_bin, 0., 1.)
+
     def forward(
         self,
         embed,
@@ -698,6 +779,36 @@ class BinnedValueLayer(Module):
 
         return values, logits
 
+# continuous quantile advantage conditioning
+
+ValueReturn = namedtuple('ValueReturn', ('v', 'v_logits', 'q', 'q_logits', 'quantile'))
+
+def to_quantiles(q, batch_size, device):
+    if not exists(q):
+        return torch.zeros((batch_size,), device = device)
+
+    q = cast_tensor(q, dtype = torch.float, device = device)
+    q = repeat(q, '-> b', b = batch_size) if q.ndim == 0 else q
+    assert_shape(q, 'b', b = batch_size)
+    return clamp(q, 0., 1.)
+
+def sample_advantage_quantile(
+    quantiles: Tensor, # float[b] in [0, 1]
+    dropout_prob: float = 0.
+) -> tuple[Tensor, Tensor]:
+    # sample upper-tail quantile in [0, p] with weight 2p
+
+    quantiles = clamp(quantiles, 0., 1.)
+    sampled = uniform_like(quantiles, 0., quantiles)
+    weights = 2. * quantiles
+
+    if dropout_prob > 0.:
+        drop = torch.rand_like(quantiles) < dropout_prob
+        sampled = sampled.masked_fill(drop, 0.)
+        weights = weights.masked_fill(drop, 1.)
+
+    return sampled, weights
+
 # attention
 
 class JointAttention(Module):
@@ -706,11 +817,13 @@ class JointAttention(Module):
         self,
         dim,
         dim_action = None,       # separate dimension for action tokens (input/output)
+        dim_value = None,
         dim_head = 64,
         heads = 8,
         kv_heads = None,
         dropout = 0.,
         accept_memories = False,
+        accept_value = False,
         actions_norm_all = False,
         learned_value_action_residual_mix = False,
         norm_eps = 1e-6,
@@ -759,6 +872,17 @@ class JointAttention(Module):
         self.mem_rmsnorm = RMSNorm(dim, eps = norm_eps) if accept_memories else None
         self.to_mem_qkv = LinearNoBias(dim, (heads + 2 * kv_heads) * dim_head) if accept_memories else None
         self.to_mem_out = LinearNoBias(dim_inner, dim) if accept_memories else None
+
+        # value expert
+
+        self.accept_value = accept_value
+
+        dim_value = default(dim_value, dim_action)
+        self.dim_value = dim_value
+
+        self.value_rmsnorm = RMSNorm(dim_value, eps = norm_eps) if accept_value else None
+        self.to_value_qkv = LinearNoBias(dim_value, (heads + 2 * kv_heads) * dim_head) if accept_value else None
+        self.to_value_out = LinearNoBias(dim_inner, dim_value) if accept_value else None
 
         # action parameters - use dim_action for input/output but same heads
         # split QKV from gate projection for cleaner control
@@ -921,10 +1045,14 @@ class JointAttention(Module):
 
         return self.to_out(out)
 
+    def project_qkv(self, x, to_qkv, split = None):
+        split = default(split, self.q_kv_split)
+        return tuple(self.split_heads(t) for t in to_qkv(x).split(split, dim = -1))
+
     def forward(
         self,
         multimodal_seq,
-        actions,
+        actions = None,
         multimodal_prefix_bidirectional_length = 0,
         rotary_emb = None,
         memories: tuple[Tensor, Tensor] | None = None,
@@ -933,53 +1061,43 @@ class JointAttention(Module):
         return_keys_values = False,
         flex_attn_fn: Callable | None = None,
         knowledge_insulate = False,
-        discretized_action_length = 0
+        discretized_action_length = 0,
+        value_tokens: Tensor | None = None,
+        cached_state_keys_values: tuple[Tensor, Tensor] | None = None
     ):
-        
+        assert exists(actions) ^ exists(value_tokens), 'pass either actions or value_tokens'
+        is_value = exists(value_tokens)
+        assert not (is_value and not self.accept_value), 'JointAttention initialized with accept_value = False'
+
         multimodal_len = size(multimodal_seq, '... [n] d') if exists(multimodal_seq) else 0
+        mq, mk, mv = self.project_qkv(self.rmsnorm(multimodal_seq), self.to_qkv) if exists(multimodal_seq) else (None, None, None)
+
+        # action or value expert
+
+        ag = None
+
+        if is_value:
+            sq, sk, sv = self.project_qkv(self.value_rmsnorm(value_tokens), self.to_value_qkv)
+        else:
+            sq, sk, sv = self.project_qkv(actions, self.to_actions_qkv, self.actions_qkv_split)
+
+            if self.attn_value_gating:
+                ag = self.split_heads(self.to_actions_gate(actions))
+
+            if self.actions_norm_all:
+                sq, sk, sv = tuple(norm(t) for norm, t in zip((self.actions_q_norm, self.actions_k_norm, self.actions_v_norm), (sq, sk, sv)))
 
         if exists(multimodal_seq):
-            multimodal_seq = self.rmsnorm(multimodal_seq)
-
-            # separate projections for multimodal seq vs actions
-
-            mq, mk, mv = self.to_qkv(multimodal_seq).split(self.q_kv_split, dim = -1)
+            q, k, v = tuple(cat(tensors, dim = -2) for tensors in zip((mq, mk, mv), (sq, sk, sv)))
         else:
-            mq = mk = mv = None
-
-        # Actions are already RMS-normalized by attn_ada_rmsnorm before being passed here
-        # (see PiZero.forward line ~2630: action_tokens, gate = attn_ada_rmsnorm(...))
-        aq, ak, av = self.to_actions_qkv(actions).split(self.actions_qkv_split, dim = -1)
-        
-        # optional gating
-        if self.attn_value_gating:
-            ag = self.to_actions_gate(actions)
-        else:
-            ag = None
-
-        if exists(multimodal_seq):
-            mq, mk, mv, aq, ak, av = tuple(self.split_heads(t) for t in (mq, mk, mv, aq, ak, av))
-        else:
-            aq, ak, av = tuple(self.split_heads(t) for t in (aq, ak, av))
-        
-        if exists(ag):
-            ag = self.split_heads(ag)
-
-        if self.actions_norm_all:
-            aq, ak, av = tuple(norm(t) for norm, t in zip((self.actions_q_norm, self.actions_k_norm, self.actions_v_norm), (aq, ak, av)))
-
-        # value residual
-
-        if exists(multimodal_seq):
-            q, k, v = tuple(cat(tensors, dim = -2) for tensors in zip((mq, mk, mv), (aq, ak, av)))
-        else:
-            q, k, v = aq, ak, av
+            q, k, v = sq, sk, sv
 
         # handle read, write memories
 
         has_memories = exists(memories) and any([m.numel() > 0 for m in memories])
 
         assert not (self.accept_memories ^ has_memories)
+        assert not (has_memories and exists(cached_state_keys_values))
 
         if has_memories:
             memories, unpack_memories = pack_with_inverse(memories, 'b * d')
@@ -996,18 +1114,26 @@ class JointAttention(Module):
             q, attn_output_unpack_memories = pack_with_inverse((mqr, q, mqw), 'b h * d')
 
         mem_read_len = size(mkr, '... [n] d') if has_memories else 0
-        prefix_len = mem_read_len + multimodal_len
+        cached_len = size(cached_state_keys_values[0], '... [n] d') if exists(cached_state_keys_values) else 0
+        prefix_len = mem_read_len + cached_len + multimodal_len
 
         # rotary embedding
 
         if exists(rotary_emb):
-            q = apply_rotary_pos_emb(rotary_emb, q)
-            k = apply_rotary_pos_emb(rotary_emb, k)
-            
-            # Extract post-RoPE keys for caching (used for KV caching in inference)
-            if exists(multimodal_seq):
-                mk = k[:, :, mem_read_len:prefix_len, :]  # state portion post-RoPE
-                ak = k[:, :, prefix_len:, :]              # action portion post-RoPE
+            rotary_new = rotary_emb[..., cached_len:, :] if cached_len > 0 else rotary_emb
+            q = apply_rotary_pos_emb(rotary_new, q)
+            k = apply_rotary_pos_emb(rotary_new, k)
+
+        if exists(cached_state_keys_values):
+            prev_k, prev_v = cached_state_keys_values
+            k = cat((prev_k, k), dim = -2)
+            v = cat((prev_v, v), dim = -2)
+
+        if exists(multimodal_seq) or exists(cached_state_keys_values):
+            mk = k[:, :, mem_read_len:prefix_len, :]
+            mv = v[:, :, mem_read_len:prefix_len, :]
+            sk = k[:, :, prefix_len:, :]
+            sv = v[:, :, prefix_len:, :]
 
         out = pizero_attend(
             q, k, v,
@@ -1037,17 +1163,21 @@ class JointAttention(Module):
 
         out = self.merge_heads(out)
 
-        # separate projections for multimodal seq vs actions
-        
-        mout, aout = out[:, :multimodal_len], out[:, multimodal_len:]
+        # separate output projections
 
-        mout, aout = self.to_out(mout), self.to_actions_out(aout)
+        mout, sout = out[:, :multimodal_len], out[:, multimodal_len:]
 
-        if self.actions_norm_all:
-            aout = self.actions_out_norm(aout)
+        mout = self.to_out(mout) if multimodal_len > 0 else None
 
-        # need to facilitate returning full merged output to match their residual path
-        output = (mout, aout)
+        if is_value:
+            sout = self.to_value_out(sout)
+        else:
+            sout = self.to_actions_out(sout)
+
+            if self.actions_norm_all:
+                sout = self.actions_out_norm(sout)
+
+        output = (mout, sout)
 
         if self.accept_memories:
             mem_out, unpack_memories = pack_with_inverse((mem_read_out, mem_write_out), 'b h * d')
@@ -1059,7 +1189,7 @@ class JointAttention(Module):
         if not return_keys_values:
             return output
 
-        return output, (mk, mv, ak, av)
+        return output, (mk, mv, sk, sv)
 
 # actions need time conditioning
 # ada-ln zero from DiT - here we will improvise with adaptive rmsnorm
@@ -1190,8 +1320,12 @@ class PiZero(Module):
         sample_guidance_beta = 5.,           # corresponds to the beta max guidance term in the RTC paper
         sample_soft_mask_lens: tuple[int, int, int] | None = None, # (condition, transition, generation) lengths - default to frozen action seq dimension 'nfa' above for condition len with 0 transition, but can be overridden
         reward_tokens_dropout_prob = 0.,
-        num_advantage_tokens = 0,
-        advantage_tokens_dropout_prob = 0.,
+        advantage_cond = False,
+        advantage_dropout_prob = 0.,
+        has_value_expert = False,
+        dim_value_expert = None,
+        value_expert_kwargs: dict = dict(),
+        value_loss_weight = 1.,
         num_recurrent_memory_tokens = 0,
         num_residual_streams = 1,
         dim_latent = None,
@@ -1328,6 +1462,12 @@ class PiZero(Module):
 
         self.final_norm_write_memories = RMSNorm(dim, eps = norm_eps) if self.has_recurrent_memories else None
 
+        assert not (is_critic and has_value_expert), 'standalone critic cannot attach a value expert'
+        assert not (has_value_expert and num_recurrent_memory_tokens > 0), 'value expert is not supported with recurrent memory tokens'
+
+        dim_value_expert = default(dim_value_expert, dim_action)
+        self.dim_value_expert = dim_value_expert
+
         # attention and feedforward
 
         layers = []
@@ -1337,10 +1477,11 @@ class PiZero(Module):
             is_first_block = i == 0
 
             layers.append(ModuleList([
-                JointAttention(dim = dim, dim_action = dim_action, dim_head = dim_head, heads = heads, actions_norm_all = action_dit_norm_all_linears, accept_memories = self.has_recurrent_memories, learned_value_action_residual_mix = not is_first_block, **self.attn_kwargs),
+                JointAttention(dim = dim, dim_action = dim_action, dim_value = dim_value_expert, dim_head = dim_head, heads = heads, actions_norm_all = action_dit_norm_all_linears, accept_memories = self.has_recurrent_memories, accept_value = has_value_expert, learned_value_action_residual_mix = not is_first_block, **self.attn_kwargs),
                 FeedForward(dim = dim, expand_factor = ff_expand_factor, glu = True, rmsnorm = True, norm_eps = norm_eps, activation = activation, **ff_kwargs),
                 FeedForward(dim = dim_action, expand_factor = action_ff_expand_factor, glu = True, norm_klass = nn.Identity, norm_all = action_dit_norm_all_linears, norm_eps = norm_eps, activation = activation, **ff_kwargs),
-                FeedForward(dim = dim, expand_factor = ff_expand_factor, glu = True, rmsnorm = True, norm_eps = norm_eps, **ff_kwargs) if self.has_recurrent_memories else None
+                FeedForward(dim = dim, expand_factor = ff_expand_factor, glu = True, rmsnorm = True, norm_eps = norm_eps, **ff_kwargs) if self.has_recurrent_memories else None,
+                FeedForward(dim = dim_value_expert, expand_factor = action_ff_expand_factor, glu = True, rmsnorm = True, norm_eps = norm_eps, activation = activation, **ff_kwargs) if has_value_expert else None
             ]))
 
             # pi05: adaptiveRMSNorm with time conditioning
@@ -1439,16 +1580,29 @@ class PiZero(Module):
 
         self.null_reward_token = nn.Parameter(torch.randn(dim))
         
-        # advantage tokens and cfg related
+        # advantage conditioning and value expert
 
-        self.num_advantage_tokens = num_advantage_tokens
-        self.can_advantage_token_cond = num_advantage_tokens > 0
+        self.has_value_expert = has_value_expert
+        self.can_advantage_cond = advantage_cond or has_value_expert
+        self.advantage_dropout_prob = advantage_dropout_prob
+        self.value_loss_weight = value_loss_weight
 
-        if self.can_advantage_token_cond:
-            self.advantage_embed = nn.Embedding(num_advantage_tokens, dim)
-            self.null_advantage_token = nn.Parameter(torch.randn(dim))
+        if self.can_advantage_cond:
+            self.to_advantage_token = nn.Sequential(
+                SinusoidalEmbed(dim, min_period = time_min_period, max_period = time_max_period),
+                MLP(dim, dim, dim, activation = nn.SiLU()),
+                Rearrange('b d -> b 1 d')
+            )
+            self.to_action_advantage = nn.Linear(dim, dim_action)
 
-        self.advantage_tokens_dropout_prob = 0.
+        if has_value_expert:
+            self.to_value_joint_state = nn.Linear(dim_joint_state, dim_value_expert)
+            self.to_value_actions = nn.Linear(dim_action_input, dim_value_expert)
+            self.v_token = nn.Parameter(torch.randn(dim_value_expert) * 0.02)
+            self.q_token = nn.Parameter(torch.randn(dim_value_expert) * 0.02)
+            self.final_value_norm = RMSNorm(dim_value_expert, eps = norm_eps)
+            self.to_v = BinnedValueLayer(dim_value_expert, **value_expert_kwargs)
+            self.to_q = BinnedValueLayer(dim_value_expert, **value_expert_kwargs)
 
         # time sampling related
 
@@ -1571,8 +1725,11 @@ class PiZero(Module):
 
         add_module(self.to_action_tokens)
 
+        if self.can_advantage_cond:
+            add_module(self.to_action_advantage)
+
         for (
-            (attn, state_ff, actions_ff, memories_ff),
+            (attn, state_ff, actions_ff, memories_ff, _),
             (attn_ada_rmsnorm, ff_ada_rmsnorm),
         ) in zip(self.layers, self.cond_layers):
 
@@ -1587,7 +1744,7 @@ class PiZero(Module):
 
     @property
     def can_cfg(self):
-        return self.reward_tokens_dropout_prob > 0.
+        return self.reward_tokens_dropout_prob > 0. or self.can_advantage_cond
 
     @property
     def device(self):
@@ -1629,9 +1786,12 @@ class PiZero(Module):
 
         assert 'is_critic' not in kwargs
         kwargs.update(is_critic = True)
+        kwargs.setdefault('has_value_expert', False)
+        kwargs.setdefault('advantage_cond', False)
 
         orig_args, orig_kwargs = self._init_args_kwargs
-        critic = PiZero(*orig_args, **orig_kwargs, **kwargs)
+        orig_kwargs = {**orig_kwargs, **kwargs}
+        critic = PiZero(*orig_args, **orig_kwargs)
 
         # load all possible shared parameters except for output head to logits (for histogram loss)
 
@@ -1648,7 +1808,7 @@ class PiZero(Module):
         trajectory_length: int,
         latents: Tensor | None = None,               # float[d] | float[b d]
         reward_tokens: Tensor | None = None,         # float[b d]
-        advantage_ids: Tensor | int | None = None,   # int[b] | int
+        advantage_quantiles: Tensor | float | None = None, # float[b] | float in [0, 1]
         internal_state_tokens: Tensor | None = None, # float[b ns d]
         frozen_actions: Tensor | None = None,        # float[b nfa da]
         soft_mask_lens: tuple[int, int, int] | None = None, # overriding the softmax inpainter at init
@@ -1665,8 +1825,12 @@ class PiZero(Module):
         critic: Module | None = None,
         actions_last_step: Tensor | None = None, # float[b na da]
         noise: Tensor | None = None,             # float[b na da]
+        qgf_scale = 0.,                          # test-time QGF (https://arxiv.org/abs/2606.11087)
     ):
         assert not self.is_critic
+
+        use_qgf = qgf_scale > 0.
+        assert not use_qgf or self.has_value_expert, 'qgf requires `has_value_expert = True`'
 
         batch_size = size(token_ids, '[b] ...')
 
@@ -1702,12 +1866,14 @@ class PiZero(Module):
 
         cached_state_kv = None
         null_cached_state_kv = None
+        qgf_prefix = None
         input_args = None
         input_kwargs = None
 
         def ode_fn(timestep, denoised_actions):
             nonlocal cached_state_kv
             nonlocal null_cached_state_kv
+            nonlocal qgf_prefix
             nonlocal input_args
             nonlocal input_kwargs
 
@@ -1742,7 +1908,7 @@ class PiZero(Module):
                 times = timestep,
                 latents = latents,
                 reward_tokens = reward_tokens,
-                advantage_ids = advantage_ids,
+                advantage_quantiles = advantage_quantiles,
                 internal_state_tokens = internal_state_tokens,
                 cached_state_keys_values = (cached_state_kv, null_cached_state_kv),
                 cond_scale = cond_scale,
@@ -1763,8 +1929,34 @@ class PiZero(Module):
 
                 flow = flow + self.rtc_guidance(denoised_actions, pred_actions, frozen_actions_for_inpaint, timestep, soft_mask_inpainter.soft_mask)
 
+            # test-time QGF
+
+            if use_qgf:
+                if not exists(qgf_prefix):
+                    prefix_kv = tree_map_detach(tree_map_tensor(new_cached_state_kv, lambda t: t[..., :-1, :]))
+                    prefix_len = size(prefix_kv[0][0], 'b h [n] d')
+                    prefix_mask = self._build_state_mask(token_ids.to(self.device), prefix_len, reward_tokens, include_advantage = False)
+                    qgf_prefix = (prefix_kv, prefix_mask, joint_states.to(self.device))
+
+                prefix_kv, prefix_mask, joint_states_device = qgf_prefix
+
+                with torch.enable_grad():
+                    padded_timestep = pad_right_ndim_to(timestep, flow.ndim)
+                    clean_actions = (denoised_actions + (1. - padded_timestep) * flow).detach().requires_grad_(True)
+
+                    value_out, *_ = self._forward_value_expert(
+                        joint_states_device,
+                        prefix_mask,
+                        cached_prefix_kv = prefix_kv,
+                        actions = clean_actions,
+                        compute_v = False,
+                        compute_q = True
+                    )
+
+                    flow = flow + qgf_scale * torch_grad(value_out.q.sum(), clean_actions)[0]
+
             if cache_kv:
-                cached_state_kv, null_cached_state_kv = tree_map_tensor((new_cached_state_kv, new_null_cached_state_kv), Tensor.detach)
+                cached_state_kv, null_cached_state_kv = tree_map_detach((new_cached_state_kv, new_null_cached_state_kv))
 
             pbar.update(1)
 
@@ -1786,7 +1978,8 @@ class PiZero(Module):
 
         # ode
 
-        trajectory = self.odeint_fn(ode_fn, noise, times)
+        with frozen(self) if use_qgf else nullcontext():
+            trajectory = self.odeint_fn(ode_fn, noise, times)
 
         sampled_actions = trajectory[-1]
 
@@ -1850,14 +2043,19 @@ class PiZero(Module):
             **kwargs
         )
 
-        if not exists(reward_tokens) or cond_scale == 0.:
+        advantage_quantiles = kwargs.get('advantage_quantiles', None)
+        has_quantile_cond = self.can_advantage_cond and exists(advantage_quantiles) and cast_tensor(advantage_quantiles).gt(0.).any().item()
+
+        if (not exists(reward_tokens) and not has_quantile_cond) or cond_scale == 0.:
             return action_flow_with_reward, (with_reward_cache_kv, None)
 
-        assert self.can_cfg, 'you need to train with reward token dropout'
+        assert self.can_cfg, 'you need to train with reward token dropout or advantage conditioning'
 
         uncond_kwargs = kwargs.copy()
-        uncond_kwargs.pop('advantage_ids', None)
         uncond_kwargs.pop('task_id', None)
+
+        if self.can_advantage_cond:
+            uncond_kwargs['advantage_quantiles'] = 0.
 
         action_flow_without_reward, without_reward_cache_kv = self.forward(
             *args,
@@ -1945,7 +2143,7 @@ class PiZero(Module):
         
         num_visual_tokens = size(visual_tokens, '... [nv] d')
 
-        for attn, ff, _, _ in self.layers:
+        for attn, ff, _, _, _ in self.layers:
 
             state_attn_out = attn.forward_only_vision_language(
                 state_tokens,
@@ -2233,6 +2431,265 @@ class PiZero(Module):
 
         return torch.max(clipped_loss, loss).mean()
 
+    def encode_state_prefix(
+        self,
+        images: Tensor | None,
+        token_ids: Tensor,
+        *,
+        visual_tokens: Tensor | None = None,
+        reward_tokens: Tensor | None = None,
+        task_id: Tensor | int | None = None,
+        external_states: tuple[Tensor, ...] | None = None
+    ):
+        batch_size, command_length = shape(token_ids, 'b nt')
+        device = token_ids.device
+
+        language_tokens = self.token_emb(token_ids.clamp(min = 0))
+
+        # vision
+
+        if exists(visual_tokens):
+            if is_shape(visual_tokens, 'b f n d'):
+                visual_tokens = rearrange(visual_tokens, 'b f n d -> b (f n) d')
+        elif exists(self.vit):
+            assert images.ndim in {4, 5}
+            is_multiple_images = is_shape(images, 'b c f h w')
+
+            if is_multiple_images:
+                images = rearrange(images, 'b c f h w -> b f c h w')
+                images, inverse_pack_image_frames = pack_with_inverse([images], '* c h w')
+
+            with torch.no_grad():
+                self.vit.eval()
+                visual_tokens = self.vit(images)
+
+            if is_multiple_images:
+                visual_tokens, = inverse_pack_image_frames(visual_tokens, '* n d')
+                visual_tokens = rearrange(visual_tokens, 'b f n d -> b (f n) d')
+        else:
+            assert images.ndim in {3, 4}, 'images must be already encoded as (batch, seq, feature dimension) or (batch, frames, seq, feature dimension)'
+            visual_tokens = rearrange(images, 'b f n d -> b (f n) d') if is_shape(images, 'b f n d') else images
+
+        visual_tokens = self.maybe_to_image_tokens(visual_tokens)
+
+        if not self.pi05:
+            visual_tokens = visual_tokens / self.token_scale
+
+        empty = visual_tokens.new_empty((batch_size, 0, self.dim))
+
+        # reward, task, external states
+
+        if not exists(reward_tokens) or (self.training and sample(self.reward_tokens_dropout_prob)):
+            reward_tokens = repeat(self.null_reward_token, 'd -> b 1 d', b = batch_size)
+
+        if self.has_task_cond:
+            if exists(task_id):
+                if isinstance(task_id, int):
+                    task_id = full((batch_size,), task_id, device = device)
+                task_token = self.task_emb(task_id)
+            else:
+                task_token = repeat(self.null_task_token, 'd -> b 1 d', b = batch_size)
+        else:
+            task_token = empty
+
+        if exists(external_states):
+            external_state_tokens = [encode(s) for encode, s in zip(self.external_state_encoders, external_states)]
+            external_state_tokens, _ = pack(external_state_tokens, 'b * d')
+        else:
+            external_state_tokens = empty
+
+        scale = self.token_scale
+
+        prefix_tokens, inverse_pack = pack_with_inverse([
+            external_state_tokens * scale,
+            visual_tokens,
+            language_tokens * scale,
+            reward_tokens * scale,
+            task_token * scale
+        ], 'b * d')
+
+        external_len = size(external_state_tokens, 'b [n] d')
+        visual_len = size(visual_tokens, 'b [n] d')
+        prefix_len = size(prefix_tokens, 'b [n] d')
+
+        pre_lang_len = external_len + visual_len
+        post_lang_len = prefix_len - pre_lang_len - command_length
+        prefix_mask = pad_at_dim(token_ids != self.lm_pad_id, (pre_lang_len, post_lang_len), value = True)
+
+        return prefix_tokens, inverse_pack, prefix_mask, pre_lang_len
+
+    def _build_state_mask(
+        self,
+        token_ids: Tensor,
+        state_len: int,
+        reward_tokens: Tensor | None = None,
+        include_advantage: bool = True
+    ) -> Tensor:
+        command_length = size(token_ids, 'b [nt]')
+        reward_len = size(reward_tokens, 'b [n] d') if is_shape(reward_tokens, 'b n d') else 1
+        post_lang_len = reward_len + int(self.has_task_cond) + int(include_advantage and self.can_advantage_cond)
+        pre_lang_len = max(state_len - command_length - post_lang_len, 0)
+        return pad_at_dim(token_ids != self.lm_pad_id, (pre_lang_len, state_len - command_length - pre_lang_len), value = True)
+
+    def _language_loss(self, tokens, labels, return_unreduced_loss = False):
+        language_logits = self.state_to_logits(tokens)
+        loss = F.cross_entropy(
+            rearrange(language_logits[:, :-1], 'b n l -> b l n'),
+            labels.long(),
+            ignore_index = self.lm_pad_id,
+            reduction = 'none'
+        )
+        return masked_mean(loss, labels != self.lm_pad_id, dim = slice(1, None) if return_unreduced_loss else None)
+
+    def value_loss_fn(
+        self,
+        value_out: ValueReturn,
+        *,
+        rewards: Tensor | None = None,          # float[b]
+        next_value_probs: Tensor | None = None, # float[b bins]
+        dones: Tensor | None = None,            # bool[b]
+        gamma: float = 0.99,
+        returns: Tensor | None = None,          # float[b]
+        return_value_loss: bool = True,
+        return_q_loss: bool = True,
+        reduction: str = 'mean'
+    ) -> tuple[Tensor | None, Tensor | None]:
+        assert exists(rewards) ^ exists(returns), 'pass either rewards (TD) or returns (MC), not both'
+
+        target_probs = self.to_v.project_distribution(
+            rewards if exists(rewards) else returns,
+            next_probs = next_value_probs if exists(rewards) else None,
+            dones = dones if exists(rewards) else None,
+            gamma = gamma
+        )
+
+        v_loss = self.to_v.loss_fn(value_out.v_logits, target_probs, reduction = reduction) if return_value_loss and exists(value_out.v_logits) else None
+        q_loss = self.to_q.loss_fn(value_out.q_logits, target_probs, reduction = reduction) if return_q_loss and exists(value_out.q_logits) else None
+
+        return v_loss, q_loss
+
+    def _value_expert_selectors(self):
+        return [
+            self.v_token, self.q_token,
+            self.to_value_joint_state, self.to_value_actions,
+            self.final_value_norm, self.to_v, self.to_q,
+            *(m for attn, _, _, _, value_ff in self.layers for m in (attn.value_rmsnorm, attn.to_value_qkv, attn.to_value_out, value_ff))
+        ]
+
+    def _forward_value_expert(
+        self,
+        joint_state: Tensor,
+        prefix_mask: Tensor,
+        *,
+        prefix_tokens: Tensor | None = None,
+        prefix_bidirectional_len: int = 0,
+        cached_prefix_kv: list[tuple[Tensor, Tensor]] | None = None,
+        actions: Tensor | None = None,
+        compute_v: bool = True,
+        compute_q: bool = True,
+        knowledge_insulate: bool = False
+    ):
+        assert exists(prefix_tokens) ^ exists(cached_prefix_kv)
+
+        batch_size = size(joint_state, '[b] djs')
+        prefix_len = size(prefix_mask, 'b [n]')
+        device = joint_state.device
+        with_q = exists(actions) and compute_q
+
+        joint_token = rearrange(self.to_value_joint_state(joint_state), 'b d -> b 1 d')
+        v_token = repeat(self.v_token, 'd -> b 1 d', b = batch_size)
+
+        empty = joint_token.new_empty((batch_size, 0, self.dim_value_expert))
+        action_tokens = self.to_value_actions(actions) if with_q else empty
+        q_token = repeat(self.q_token, 'd -> b 1 d', b = batch_size) if with_q else empty
+
+        value_tokens, inverse_pack = pack_with_inverse([joint_token, v_token, action_tokens, q_token], 'b * d')
+        value_len = size(value_tokens, 'b [n] d')
+        total_len = prefix_len + value_len
+
+        mask = pad_right_at_dim(prefix_mask, value_len, value = True)
+
+        # segment 1: joint + v, segment 2: actions + q
+
+        ar_mask = torch.zeros((batch_size, total_len), dtype = torch.int, device = device)
+        ar_mask[:, prefix_len] = 1
+
+        if with_q:
+            ar_mask[:, prefix_len + 2] = 1
+
+        seq = (mask.float().cumsum(dim = -1) - 1).clamp_min(0)
+        rotary_emb = rearrange(self.rotary_emb(seq), 'b n d -> b 1 n d')
+
+        state_tokens = prefix_tokens * self.token_scale if exists(prefix_tokens) else None
+        cached_kv_iter = iter(default(cached_prefix_kv, []))
+        prefix_kv = []
+
+        for attn, state_ff, _, _, value_ff in self.layers:
+            (state_attn_out, value_attn_out), (state_keys, state_values, _, _) = attn(
+                state_tokens,
+                value_tokens = value_tokens,
+                cached_state_keys_values = next(cached_kv_iter, None),
+                multimodal_prefix_bidirectional_length = prefix_bidirectional_len,
+                rotary_emb = rotary_emb,
+                mask = mask,
+                ar_mask = ar_mask,
+                return_keys_values = True,
+                knowledge_insulate = knowledge_insulate
+            )
+
+            if exists(state_tokens):
+                prefix_kv.append((state_keys, state_values))
+                state_tokens = state_tokens + state_attn_out
+                state_tokens = state_tokens + state_ff(state_tokens)
+
+            value_tokens = value_tokens + value_attn_out
+            value_tokens = value_tokens + value_ff(value_tokens)
+
+        value_tokens = self.final_value_norm(value_tokens)
+        _, v_embed, _, q_embed = inverse_pack(value_tokens, 'b * d')
+
+        v_value, v_logits = self.to_v(rearrange(v_embed, 'b 1 d -> b d'), return_value_and_logits = True) if compute_v else (None, None)
+        q_value, q_logits = self.to_q(rearrange(q_embed, 'b 1 d -> b d'), return_value_and_logits = True) if with_q else (None, None)
+        quantile = self.to_v.cdf(v_logits, q_value) if exists(v_logits) and exists(q_value) else None
+
+        return ValueReturn(v_value, v_logits, q_value, q_logits, quantile), state_tokens, prefix_kv
+
+    @move_input_tensors_to_device
+    def forward_value_expert(
+        self,
+        images: Tensor | None,
+        token_ids: Tensor,
+        joint_state: Tensor,
+        actions: Tensor | None = None,
+        *,
+        visual_tokens: Tensor | None = None,
+        reward_tokens: Tensor | None = None,
+        task_id: Tensor | int | None = None,
+        external_states: tuple[Tensor, ...] | None = None,
+        knowledge_insulate: bool = False
+    ) -> ValueReturn:
+        assert self.has_value_expert, '`has_value_expert` must be set to True on `PiZero`'
+
+        prefix_tokens, _, prefix_mask, bidirectional_len = self.encode_state_prefix(
+            images = images,
+            token_ids = token_ids,
+            visual_tokens = visual_tokens,
+            reward_tokens = reward_tokens,
+            task_id = task_id,
+            external_states = external_states
+        )
+
+        value_out, *_ = self._forward_value_expert(
+            joint_state,
+            prefix_mask,
+            prefix_tokens = prefix_tokens,
+            prefix_bidirectional_len = bidirectional_len,
+            actions = actions,
+            knowledge_insulate = knowledge_insulate
+        )
+
+        return value_out
+
     def _forward_xm_extra_flow(
         self,
         token_ids,
@@ -2245,6 +2702,7 @@ class PiZero(Module):
         action_prefix_mask = None,
         latents = None,
         internal_state_tokens = None,
+        advantage_quantiles = None,
         discretized_action_length = 0,
         knowledge_insulate = False
     ):
@@ -2277,6 +2735,7 @@ class PiZero(Module):
             times = extra_times,
             latents = rep(latents),
             internal_state_tokens = rep(internal_state_tokens),
+            advantage_quantiles = rep(advantage_quantiles),
             cached_state_keys_values = tree_map_tensor(cached_state_keys_values, rep),
             return_actions_flow = True,
             knowledge_insulate = knowledge_insulate
@@ -2301,12 +2760,19 @@ class PiZero(Module):
         past_recurrent_memory_tokens: Tensor | None = None,      # float[b {self._nm} d]
         task_id: Tensor | int | None = None,                      # int[b]
         task_status: Tensor | None = None,                       # int[b]
-        advantage_ids: Tensor | int | None = None,               # int[b]
+        advantage_quantiles: Tensor | float | None = None,       # float[b] | float in [0, 1]
+        rewards: Tensor | None = None,                           # float[b]
+        next_value_probs: Tensor | None = None,                  # float[b bins]
+        dones: Tensor | None = None,                             # bool[b]
+        gamma: float = 0.99,
+        returns: Tensor | None = None,                           # float[b]
         return_actions_flow = False,
         return_state_keys_values = False,
         cached_state_keys_values: list[tuple[Tensor, Tensor]] | None = None,
         return_language_loss = True,
         return_action_flow_loss = True,
+        return_value_loss: bool | None = None,
+        return_q_loss: bool | None = None,
         return_unreduced_loss = False,
         knowledge_insulate = False,
         visual_tokens: Tensor | None = None,                     # float[b nv d]
@@ -2316,10 +2782,98 @@ class PiZero(Module):
         inferencing = exists(cached_state_keys_values)
         assert not (inferencing and not return_actions_flow), 'must be generating action trajectory if receiving cached state key values'
 
-        if not exists(actions) and not self.is_critic:
-            return self.sample_actions(images, token_ids, joint_state, noise = noise, **kwargs)
+        has_value_targets = exists(rewards) or exists(returns)
+        is_training_flow = not return_actions_flow and not self.is_critic
+        default_value_loss = self.has_value_expert and is_training_flow and not inferencing and has_value_targets
+
+        return_value_loss = default(return_value_loss, default_value_loss)
+        return_q_loss = default(return_q_loss, default_value_loss and exists(actions))
+        train_value = return_value_loss or return_q_loss
+
+        if train_value:
+            assert self.has_value_expert, '`has_value_expert` must be set to True to compute value or q loss'
+            assert exists(rewards) ^ exists(returns), 'pass either `rewards` (TD) or `returns` (MC) to compute value or q loss'
+
+        if not exists(actions) and not self.is_critic and not train_value:
+            return self.sample_actions(
+                images, token_ids, joint_state,
+                noise = noise, latents = latents, reward_tokens = reward_tokens,
+                advantage_quantiles = advantage_quantiles, internal_state_tokens = internal_state_tokens,
+                **kwargs
+            )
+
+        assert exists(actions) or (return_value_loss and not return_q_loss and not return_action_flow_loss and not exists(task_status)), 'actions are required unless computing only value (and optional language) loss'
 
         batch, orig_actions, device = size(token_ids, '[b] ...'), actions, token_ids.device
+
+        # encode state prefix and maybe run value expert
+
+        need_on_the_fly_quantile = not exists(advantage_quantiles) and return_action_flow_loss
+        run_value_expert = self.has_value_expert and not inferencing and is_training_flow and (train_value or need_on_the_fly_quantile)
+
+        v_loss = q_loss = None
+        prefix_out = prefix_kv = None
+
+        if not inferencing:
+            labels = token_ids[:, 1:]
+
+            prefix_tokens, inverse_packed_prefix, prefix_mask, prefix_bidirectional_len = self.encode_state_prefix(
+                images = images,
+                token_ids = token_ids,
+                visual_tokens = visual_tokens,
+                reward_tokens = reward_tokens,
+                task_id = task_id,
+                external_states = external_states
+            )
+
+            empty_token = prefix_tokens.new_empty((batch, 0, self.dim))
+
+            if run_value_expert:
+                with nullcontext() if train_value else frozen(self, *self._value_expert_selectors()):
+                    value_out, prefix_out, prefix_kv = self._forward_value_expert(
+                        joint_state,
+                        prefix_mask,
+                        prefix_tokens = prefix_tokens,
+                        prefix_bidirectional_len = prefix_bidirectional_len,
+                        actions = orig_actions,
+                        compute_v = return_value_loss or need_on_the_fly_quantile,
+                        compute_q = return_q_loss or need_on_the_fly_quantile,
+                        knowledge_insulate = knowledge_insulate and train_value
+                    )
+
+                if train_value:
+                    v_loss, q_loss = self.value_loss_fn(
+                        value_out,
+                        rewards = rewards,
+                        next_value_probs = next_value_probs,
+                        dones = dones,
+                        gamma = gamma,
+                        returns = returns,
+                        return_value_loss = return_value_loss,
+                        return_q_loss = return_q_loss,
+                        reduction = 'none' if return_unreduced_loss else 'mean'
+                    )
+
+                skip_action_pass = (
+                    not return_action_flow_loss and
+                    not exists(task_status) and
+                    not (exists(orig_actions) and self.predict_discretized_action_aux_loss) and
+                    not record_and_return_memory_tokens and
+                    not return_state_keys_values
+                )
+
+                if skip_action_pass:
+                    zero = repeat(self.zero, '-> b', b = batch) if return_unreduced_loss else self.zero
+                    v_loss = default(v_loss, zero)
+                    q_loss = default(q_loss, zero)
+
+                    language_loss = zero
+                    if return_language_loss:
+                        _, _, tokens, _, _ = inverse_packed_prefix(self.final_norm(prefix_out), 'b * d')
+                        language_loss = self._language_loss(tokens, labels, return_unreduced_loss)
+
+                    total_loss = language_loss * self.lm_loss_weight + (v_loss + q_loss) * self.value_loss_weight
+                    return total_loss, (language_loss, zero, zero, v_loss, q_loss)
 
         # noising the action for flow matching
 
@@ -2472,96 +3026,31 @@ class PiZero(Module):
         discretized_action_length = 0
         discrete_action_ids = None
 
+        quantiles = None
+        flow_loss_weights = None
+
         # FAST aux tokens are only needed for the discrete action loss
 
-        if exists(orig_actions) and not return_actions_flow and not self.is_critic and self.predict_discretized_action_aux_loss:
+        if exists(orig_actions) and is_training_flow and self.predict_discretized_action_aux_loss:
             discrete_action_ids = self.discretized_action_tokenizer(orig_actions)
             discrete_action_ids = pad_sequence([as_tensor(ids, device = device) for ids in discrete_action_ids], value = -1)
             discretized_action_length = size(discrete_action_ids, '... [na]')
 
+        # advantage conditioning
+
+        advantage_tokens = None
+
+        if self.can_advantage_cond:
+            on_the_fly = run_value_expert and exists(value_out.quantile) and not exists(advantage_quantiles)
+            quantiles = value_out.quantile.detach() if on_the_fly else to_quantiles(advantage_quantiles, batch, device)
+
+            if self.training and not inferencing and is_training_flow and (on_the_fly or exists(advantage_quantiles)):
+                quantiles, flow_loss_weights = sample_advantage_quantile(quantiles, self.advantage_dropout_prob)
+
+            advantage_tokens = self.to_advantage_token(quantiles)
+            action_tokens = action_tokens + self.to_action_advantage(advantage_tokens)
+
         if not inferencing:
-            # language
-
-            labels = token_ids[:, 1:]
-
-            language_tokens = self.token_emb(token_ids)
-
-            # vision
-
-            if exists(visual_tokens):
-                pass
-            elif exists(self.vit):
-                assert images.ndim in {4, 5}
-                is_multiple_images = images.ndim == 5
-
-                if is_multiple_images:
-                    images = rearrange(images, 'b c f h w -> b f c h w')
-                    images, inverse_pack_image_frames = pack_with_inverse([images], '* c h w')
-
-                with torch.no_grad():
-                    self.vit.eval()
-                    visual_tokens = self.vit(images)
-
-                if is_multiple_images:
-                    visual_tokens, = inverse_pack_image_frames(visual_tokens, '* n d')
-                    visual_tokens = rearrange(visual_tokens, 'b f n d -> b (f n) d')
-
-            else:
-                assert images.ndim in {3, 4}, 'images must be already encoded as (batch, seq, feature dimension) or (batch, frames, seq, feature dimension)'
-
-                if images.ndim == 4:
-                    images = rearrange(images, 'b f n d -> b (f n) d')
-
-                visual_tokens = images
-
-            visual_tokens = self.maybe_to_image_tokens(visual_tokens)
-
-            if not self.pi05:
-                visual_tokens = visual_tokens / self.token_scale
-
-            # empty
-
-            empty_token = visual_tokens.new_empty((batch, 0, self.dim))
-
-            # maybe reward tokens
-
-            if not exists(reward_tokens):
-                reward_tokens = repeat(self.null_reward_token, 'd -> b 1 d', b = batch)
-
-            # maybe advantage tokens
-
-            if self.can_advantage_token_cond:
-                if exists(advantage_ids):
-                    if isinstance(advantage_ids, int):
-                        advantage_ids = full((batch,), advantage_ids, device = self.device)
-
-                    advantage_tokens = self.advantage_embed(advantage_ids)
-                else:
-                    advantage_tokens = repeat(self.null_advantage_token, 'd -> b 1 d', b = batch)
-            else:
-                advantage_tokens = empty_token
-
-            # maybe dropout reward or advantage tokens for cfg
-
-            if self.training and sample(self.reward_tokens_dropout_prob):
-                reward_tokens = repeat(self.null_reward_token, 'd -> b 1 d', b = batch)
-
-            if self.training and sample(self.advantage_tokens_dropout_prob):
-                advantage_tokens = repeat(self.null_advantage_token, 'd -> b 1 d', b = batch)
-
-            # maybe task token
-
-            if self.has_task_cond:
-                if exists(task_id):
-                    if isinstance(task_id, int):
-                        task_id = full((batch,), task_id, device = self.device)
-                    task_token = self.task_emb(task_id)
-                else:
-                    task_token = repeat(self.null_task_token, 'd -> b 1 d', b = batch)
-
-            else:
-                task_token = empty_token
-
             # handle maybe discretized action prediction
 
             discrete_action_tokens = empty_token
@@ -2574,52 +3063,26 @@ class PiZero(Module):
 
                 discrete_action_tokens = self.discrete_action_embeds(discrete_action_ids_in_pack)
 
-            # additional external states
+            post_state_tokens = cat((default(advantage_tokens, empty_token), discrete_action_tokens), dim = 1) * self.token_scale
+            post_state_len = size(post_state_tokens, 'b [n] d')
+            state_mask = pad_right_at_dim(prefix_mask, post_state_len, value = True)
 
-            if exists(external_states):
-                external_state_tokens = [encode(external_state) for encode, external_state in zip(self.external_state_encoders, external_states)]
-                external_state_tokens, _ = pack(external_state_tokens, 'b * d')
-
-            else:
-                external_state_tokens = visual_tokens.new_empty((batch, 0, self.dim))
-
-            scale = self.token_scale
-
-            language_tokens = language_tokens * scale
-            reward_tokens = reward_tokens * scale
-            advantage_tokens = advantage_tokens * scale
-            task_token = task_token * scale
-            external_state_tokens = external_state_tokens * scale
-            discrete_action_tokens = discrete_action_tokens * scale
-
-            # concat visual rep with language
-
-            state_tokens, inverse_packed_states = pack_with_inverse([
-                external_state_tokens,
-                visual_tokens,
-                language_tokens,
-                reward_tokens,
-                advantage_tokens,
-                task_token,
-                discrete_action_tokens
-            ], 'b * d')
+            state_tokens = post_state_tokens if run_value_expert else cat((prefix_tokens, post_state_tokens), dim = 1)
 
         # take care of masking for variable lengthed states, starting with the language tokens
 
         # which then leads to proper rotary embeddings
 
-        command_length = size(token_ids, '... [nt]')
-
-        language_mask = token_ids != self.lm_pad_id
-
-        state_length = size(cached_state_keys_values[0][0], '... [n] d') if inferencing else size(state_tokens, '... [n] d')
+        state_length = size(cached_state_keys_values[0][0], '... [n] d') if inferencing else size(state_mask, '... [n]')
 
         mem_read_len = size(past_recurrent_memory_tokens, '... [nm] d')
         mem_write_len = size(write_memory_tokens, '... [nm] d')
         prefix_len = state_length + mem_read_len
 
-        mask = F.pad(language_mask, (state_length - command_length, action_with_registers_length), value = True)
-        mask = F.pad(mask, (mem_read_len, mem_write_len), value = True)
+        if inferencing:
+            state_mask = self._build_state_mask(token_ids, state_length, reward_tokens)
+
+        mask = pad_at_dim(state_mask, (mem_read_len, action_with_registers_length + mem_write_len), value = True)
 
         # construct ar_mask for segment based bidirectional attention
 
@@ -2663,13 +3126,13 @@ class PiZero(Module):
 
         if not inferencing:
             # We want visual tokens (and anything before them: read memories, external states) bidirectional, language causal
-            multimodal_prefix_bidirectional_length = mem_read_len + size(external_state_tokens, '... [n] d') + size(visual_tokens, '... [nv] d')
+            multimodal_prefix_bidirectional_length = mem_read_len + prefix_bidirectional_len
 
         # prepare maybe flex attention
 
         flex_attn_fn = None
 
-        if not inferencing and self.use_flex_attn and state_tokens.is_cuda:
+        if not inferencing and not run_value_expert and self.use_flex_attn and state_tokens.is_cuda:
 
             seq_len = prefix_len + size(action_tokens, '... [n] da') + mem_write_len
 
@@ -2686,6 +3149,7 @@ class PiZero(Module):
 
         # state keys and values for caching during inference
 
+        prefix_kv_iter = iter(default(prefix_kv, []))
         cached_state_key_values_iter = iter(default(cached_state_keys_values, []))
 
         if exists(state_tokens):
@@ -2699,7 +3163,7 @@ class PiZero(Module):
             next_state_cached_keys_values = []
 
             for (
-                (attn, state_ff, actions_ff, memories_ff),
+                (attn, state_ff, actions_ff, memories_ff, _),
                 (attn_ada_rmsnorm, ff_ada_rmsnorm),
             ) in zip(self.layers, self.cond_layers):
                 # joint attention
@@ -2723,7 +3187,8 @@ class PiZero(Module):
                     return_keys_values = True,
                     knowledge_insulate = knowledge_insulate,
                     memories = memory_tokens,
-                    discretized_action_length = discretized_action_length
+                    discretized_action_length = discretized_action_length,
+                    cached_state_keys_values = next(prefix_kv_iter, None)
                 )
 
                 next_state_cached_keys_values.append((state_keys, state_values))
@@ -2780,7 +3245,7 @@ class PiZero(Module):
             next_state_cached_keys_values = cached_state_keys_values
 
             for (
-                (attn, state_ff, actions_ff, memories_ff),
+                (attn, state_ff, actions_ff, memories_ff, _),
                 (attn_ada_rmsnorm, ff_ada_rmsnorm),
             ) in zip(self.layers, self.cond_layers):
                 # actions attention
@@ -2839,9 +3304,14 @@ class PiZero(Module):
         if not inferencing:
             # unpack and unembed to predictions
 
+            if run_value_expert:
+                state_tokens = cat((prefix_out, state_tokens), dim = 1)
+
             state_tokens = self.final_norm(state_tokens)
 
-            _, visual_tokens, tokens, *_, maybe_discrete_action_tokens = inverse_packed_states(state_tokens, 'b * d')
+            prefix_state_len = size(prefix_tokens, 'b [n] d')
+            _, visual_tokens, tokens, _, _ = inverse_packed_prefix(slice_left_at_dim(state_tokens, prefix_state_len, dim = 1), 'b * d')
+            maybe_discrete_action_tokens = slice_right_at_dim(state_tokens, discretized_action_length, dim = 1)
 
         *_, action_tokens = inverse_pack_action_registers(action_tokens)
 
@@ -2876,7 +3346,7 @@ class PiZero(Module):
 
         # validate loss being returned
 
-        assert return_language_loss or return_action_flow_loss or exists(task_status)
+        assert return_language_loss or return_action_flow_loss or exists(task_status) or train_value
 
         # task status cross entropy loss
 
@@ -2931,7 +3401,7 @@ class PiZero(Module):
                 return masked_mean(elementwise, loss_mask, dim = dim)
 
             if not use_xm:
-                flow_loss = calc_flow_loss(pred_actions_flow, flow, flow_loss_mask, reduce_loss_dim)
+                flow_loss = calc_flow_loss(pred_actions_flow, flow, flow_loss_mask, slice(1, None) if exists(flow_loss_weights) else reduce_loss_dim)
             else:
                 num_extra = xm_candidates - 1
 
@@ -2945,6 +3415,7 @@ class PiZero(Module):
                     action_prefix_mask = action_prefix_mask,
                     latents = latents,
                     internal_state_tokens = orig_internal_state_tokens,
+                    advantage_quantiles = quantiles,
                     discretized_action_length = discretized_action_length,
                     knowledge_insulate = knowledge_insulate
                 )
@@ -2958,8 +3429,11 @@ class PiZero(Module):
                 candidate_losses, _ = pack((loss_0, loss_extra), 'b *')
                 flow_loss = candidate_losses.amin(dim = -1)
 
-                if not return_unreduced_loss:
-                    flow_loss = masked_mean(flow_loss, is_not_invalid_mask)
+            if exists(flow_loss_weights):
+                flow_loss = flow_loss * flow_loss_weights
+
+            if (use_xm or exists(flow_loss_weights)) and not return_unreduced_loss:
+                flow_loss = masked_mean(flow_loss, is_not_invalid_mask)
 
         # maybe discrete action embed loss
 
@@ -2985,18 +3459,7 @@ class PiZero(Module):
         language_loss = zero
 
         if return_language_loss:
-            language_logits = self.state_to_logits(tokens)
-
-            language_loss = F.cross_entropy(
-                rearrange(language_logits[:, :-1], 'b n l -> b l n'),
-                labels.long(),
-                ignore_index = self.lm_pad_id,
-                reduction = 'none'
-            )
-
-            mask = labels != self.lm_pad_id
-
-            language_loss = masked_mean(language_loss, mask, dim = reduce_loss_dim)
+            language_loss = self._language_loss(tokens, labels, return_unreduced_loss)
 
         # loss breakdown
 
@@ -3018,6 +3481,18 @@ class PiZero(Module):
             total_loss = (
                 total_loss +
                 pred_task_status_loss * self.task_status_loss_weight
+            )
+
+        # add the value / q distributional losses if needed
+
+        if train_value:
+            v_loss = default(v_loss, zero)
+            q_loss = default(q_loss, zero)
+            loss_breakdown = (*loss_breakdown, v_loss, q_loss)
+
+            total_loss = (
+                total_loss +
+                (v_loss + q_loss) * self.value_loss_weight
             )
 
         # returning
@@ -3505,7 +3980,7 @@ class JoinedReplayDataset(Dataset):
         
         meta_episode_id = self.meta_episode_offsets[dataset_idx] + relative_episode_idx
         
-        # Get meta fields (value, advantages, advantage_ids)
+        # Get meta fields (value, advantages, advantage_quantiles)
         for field in self.meta_buffer.fieldnames:
             meta_data = self.meta_buffer.data[field][meta_episode_id.item(), timestep_index.item()]
             data[field] = tensor(meta_data)
@@ -3531,6 +4006,7 @@ class PiZeroSix(Module):
         config: dict | RecapConfig = DEFAULT_RECAP_CONFIG,
         cpu = False,
         workspace_folder = './workspace',
+        inference_advantage_quantile = 0.9,
         accelerate_kwargs: dict = dict(),
     ):
         super().__init__()
@@ -3563,17 +4039,15 @@ class PiZeroSix(Module):
 
         self.agent = agent
 
-        assert agent.actor.can_advantage_token_cond, '`num_advantage_tokens` must be set to greater than 1 to employ the Pi0.6 learning from experience scheme'
+        assert agent.actor.can_advantage_cond, '`advantage_cond = True` (or `has_value_expert = True`) must be set'
 
         assert agent.critic.critic_use_discrete_bins, 'they use discretized values'
+
+        self.inference_advantage_quantile = inference_advantage_quantile
 
         # wrapping
 
         agent.actor, agent.critic = self.accelerate.prepare(agent.actor, agent.critic)
-
-        # positive advantage id
-
-        self.positive_advantage_id = agent.actor.num_advantage_tokens - 1 # assume the last advantage token is the highest positive, if there is gradation
 
         # labeling
 
@@ -3729,7 +4203,7 @@ class PiZeroSix(Module):
                 value = 'float',
                 advantages = 'float',
                 returns = 'float',
-                advantage_ids = 'int'
+                advantage_quantiles = 'float'
             ),
             meta_fields = dict(
                 task_id = 'int'
@@ -3752,7 +4226,7 @@ class PiZeroSix(Module):
 
         self.calculate_return_or_advantages_(dataset, type = 'advantages', mode = 'pretrain', destination_buffer = values_and_advantages)
 
-        self.set_advantage_token_id_(values_and_advantages, mode = 'pretrain')
+        self.set_advantage_quantiles_(values_and_advantages)
 
         self.train_policy_network(joined_dataset, num_train_steps = num_train_steps_actor, batch_size = batch_size)
 
@@ -3806,7 +4280,7 @@ class PiZeroSix(Module):
                 value = 'float',
                 advantages = 'float',
                 returns = 'float',
-                advantage_ids = 'int'
+                advantage_quantiles = 'float'
             ),
             meta_fields = dict(
                 task_id = 'int'
@@ -3828,9 +4302,9 @@ class PiZeroSix(Module):
         if recalculate_advantages_with_finetuned_critic:
             self.update_buffer_values_(dataset, batch_size = batch_size, task_id = task_id, destination_buffer = values_and_advantages)
             self.calculate_return_or_advantages_(dataset, type = 'advantages', mode = 'finetune', destination_buffer = values_and_advantages)
-            self.set_advantage_token_id_(values_and_advantages, mode = 'finetune')
+            self.set_advantage_quantiles_(values_and_advantages)
 
-        self.train_policy_network(joined_dataset, advantage_id = self.positive_advantage_id, task_id = task_id, num_train_steps = num_train_steps_actor, batch_size = batch_size)
+        self.train_policy_network(joined_dataset, advantage_quantile = 1., task_id = task_id, num_train_steps = num_train_steps_actor, batch_size = batch_size)
 
         self.save(sft_workspace)
 
@@ -3861,9 +4335,11 @@ class PiZeroSix(Module):
 
         all_rollout_data = [ReplayBuffer.from_folder(data_dir) for data_dir in all_data_folders]
 
+        dataset_fields = ['images', 'text', 'internal', 'actions', 'actions_last_step']
+
         all_datasets = [
-            self.dataset(pretrain_data, task_id = task_id, return_indices = True),
-            *[self.dataset(data, return_indices = True) for data in all_rollout_data]
+            self.dataset(pretrain_data, task_id = task_id, fields = dataset_fields, return_indices = True),
+            *[self.dataset(data, fields = dataset_fields, return_indices = True) for data in all_rollout_data]
         ]
 
         num_meta_episodes = sum(len(d.valid_episodes) for d in all_datasets)
@@ -3880,7 +4356,7 @@ class PiZeroSix(Module):
                 value = 'float',
                 advantages = 'float',
                 returns = 'float',
-                advantage_ids = 'int'
+                advantage_quantiles = 'float'
             ),
             meta_fields = dict(
                 task_id = 'int'
@@ -3916,8 +4392,8 @@ class PiZeroSix(Module):
             self.calculate_return_or_advantages_(d, type = 'advantages', mode = 'finetune', destination_buffer = values_and_advantages, destination_episode_offset = offset)
             offset += len(d.valid_episodes)
 
-        # 6. Step 4: Calculate the percentile cutoff and set advantage token ids
-        self.set_advantage_token_id_(values_and_advantages, mode = 'finetune')
+        # 6. Step 4: Set continuous advantage quantiles per task
+        self.set_advantage_quantiles_(values_and_advantages)
 
         # 7. Step 5: Train actor
         self.train_policy_network(joined_dataset, num_train_steps = num_train_steps_actor, batch_size = batch_size)
@@ -4059,7 +4535,7 @@ class PiZeroSix(Module):
         num_train_steps: int,
         optim_klass = AdamAtan2,
         task_id: int | None = None,
-        advantage_id: int | None = None, # for step 2 (SFT stage) - (or the 0th iteration of the finetuning loop) they fix the advantage token to be always positive
+        advantage_quantile: float | None = None, # fixed quantile override (e.g. 1. for SFT stage)
         batch_size = 8,
         lr = 3e-4,
         weight_decay = 1e-2,
@@ -4077,8 +4553,8 @@ class PiZeroSix(Module):
             'actions_last_step'
         ])
 
-        if exists(advantage_id):
-            fields.append('advantage_ids')
+        if not exists(advantage_quantile) and isinstance(experience, ReplayBuffer) and 'advantage_quantiles' in experience.fieldnames:
+            fields = [*fields, 'advantage_quantiles']
 
         dataloader = self.dataloader(
             experience,
@@ -4098,10 +4574,11 @@ class PiZeroSix(Module):
 
             batch_dict = next(dl_iter)
 
-            batch_dict.pop('task_id', None)
+            for key in ('task_id', 'value', 'advantages', 'returns'):
+                batch_dict.pop(key, None)
 
-            if exists(advantage_id):
-                batch_dict['advantage_ids'] = advantage_id
+            if exists(advantage_quantile):
+                batch_dict['advantage_quantiles'] = advantage_quantile
 
             loss, *_ = model(task_id = task_id, **batch_dict)
 
@@ -4301,11 +4778,10 @@ class PiZeroSix(Module):
         dest_buffer.flush()
 
     @beartype
-    def set_advantage_token_id_(
+    def set_advantage_quantiles_(
         self,
         experiences: ReplayBuffer | Dataset,
         num_advantages_sample = 10_000,
-        mode: Literal['pretrain', 'finetune'] = 'finetune',
         destination_buffer: ReplayBuffer | None = None,
         destination_episode_offset: int = 0
     ):
@@ -4327,13 +4803,6 @@ class PiZeroSix(Module):
         max_timesteps = buffer.max_timesteps
 
         for task_id in all_task_ids.unique().tolist():
-
-            task_str = self.task_strings[task_id]
-            task_config = self.config.tasks[task_str]
-
-            threshold = 1. - getattr(task_config, mode).positive_data_fraction
-
-            # sample and get the percentile cutoff for whether to set advantage to "positive" label
 
             task_mask = all_task_ids == task_id
 
@@ -4383,15 +4852,13 @@ class PiZeroSix(Module):
 
             advantages = einx.get_at('[e t], b [2] -> b', read_buffer.data['advantages'], read_indices)
 
-            # determine the advantage at designated percentile per task
-            advantage_cutoff = torch.quantile(advantages, threshold)
-
-            # calculate labels for all task indices using this cutoff
+            # empirical advantage quantiles per task
             all_advantages = einx.get_at('[e t], b [2] -> b', read_buffer.data['advantages'], dest_indices)
-            advantage_token_ids = (all_advantages >= advantage_cutoff).int()
+            sorted_advantages = advantages.sort().values
+            advantage_quantiles = torch.searchsorted(sorted_advantages, all_advantages, right = True).float() / sorted_advantages.numel()
 
             # set it back for all indices
-            einx.set_at('[e t], b [2], b', dest_buffer.data['advantage_ids'], dest_indices, advantage_token_ids)
+            einx.set_at('[e t], b [2], b', dest_buffer.data['advantage_quantiles'], dest_indices, advantage_quantiles)
 
         dest_buffer.flush()
 
@@ -4498,7 +4965,7 @@ class PiZeroSix(Module):
         has_task = task_id >= 0
         normalize_reward_by_steps = default(normalize_reward_by_steps, has_task)
 
-        assert cond_scale > 0., f'classifier free guidance scaling must be enabled for proposed pi0.6'
+        assert cond_scale >= 0., 'classifier free guidance scaling must be non-negative'
 
         assert exists(steps) ^ has_task, 'either `steps` or `task_id` must be defined, but not both - each task has its own specified max length for normalizing the rewards'
 
@@ -4567,10 +5034,6 @@ class PiZeroSix(Module):
             )
         )
 
-        # during roll out for gathering experience, they use positive advantage w/ cfg
-
-        highest_advantage_id = actor.num_advantage_tokens - 1
-
         # mock env
 
         for _ in range(num_episodes):
@@ -4595,9 +5058,9 @@ class PiZeroSix(Module):
                         steps = flow_sampling_steps,
                         critic = critic,
                         actions_last_step = actions_last_step,
-                        advantage_ids = highest_advantage_id,
                         cond_scale = cond_scale,
                         task_id = task_id,
+                        advantage_quantiles = self.inference_advantage_quantile,
                         **sampling_kwargs
                     )
 

@@ -5,6 +5,8 @@ from memmap_replay_buffer import (
 from pi_zero_pytorch.pi_zero import (
     PiZero, π0,
     SigLIP,
+    BinnedValueLayer,
+    sample_advantage_quantile,
     SoftMaskInpainter,
     RTCGuidance,
     EFPO,
