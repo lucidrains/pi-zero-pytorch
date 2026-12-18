@@ -1841,3 +1841,31 @@ def test_labeller_advantage_quantiles(tmp_path):
 
     assert state.training_state['current_step'] > 0
     assert not state.training_state['is_training']
+
+@param('mark_fn', ('set_episode_fail_', 'set_episode_success_'))
+def test_marked_timestep_keeps_terminal_reward(mark_fn, tmp_path):
+    from types import SimpleNamespace
+    from pi_zero_pytorch.pi_zero import PiZeroSix
+
+    buffer = ReplayBuffer(
+        str(tmp_path / 'buffer'),
+        max_episodes = 1,
+        max_timesteps = 6,
+        fields = dict(reward = 'float'),
+        meta_fields = dict(fail = 'bool', task_completed = 'int', marked_timestep = 'int'),
+        overwrite = True
+    )
+
+    buffer.episode_lens[0] = 6
+    buffer.data['reward'][0] = 1.
+
+    fake_agent = SimpleNamespace(task_fail_penalty = torch.tensor(-100.))
+    getattr(PiZeroSix, mark_fn)(fake_agent, buffer, episode_id = 0, timestep = 3)
+
+    # the marked timestep must still be inside the episode
+
+    episode_len = int(buffer.episode_lens[0])
+    assert episode_len == 4
+
+    expected_reward = -100. if mark_fn == 'set_episode_fail_' else 0.
+    assert buffer.data['reward'][0, episode_len - 1] == expected_reward

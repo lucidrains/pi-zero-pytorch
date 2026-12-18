@@ -4867,7 +4867,7 @@ class PiZeroSix(Module):
             max_len = experiences.episode_lens[episode_id]
             timestep = int(max_len - 1)
         else:
-            experiences.episode_lens[episode_id] = timestep
+            experiences.episode_lens[episode_id] = timestep + 1
 
         reward = experiences.store_datapoint(
             episode_id,
@@ -4908,7 +4908,7 @@ class PiZeroSix(Module):
             max_len = experiences.episode_lens[episode_id]
             timestep = int(max_len - 1)
         else:
-            experiences.episode_lens[episode_id] = timestep
+            experiences.episode_lens[episode_id] = timestep + 1
 
         reward = experiences.store_datapoint(
             episode_id,
