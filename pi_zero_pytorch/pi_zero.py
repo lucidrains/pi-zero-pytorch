@@ -14,6 +14,7 @@ from beartype.door import is_bearable
 from beartype.typing import Callable, Literal
 
 from inspect import signature
+from copy import deepcopy
 from contextlib import contextmanager, nullcontext
 from functools import partial, wraps
 from collections import namedtuple
@@ -222,7 +223,8 @@ def project(x, y):
     y, _ = pack_with_inverse(y, 'b *')
 
     dtype = x.dtype
-    x, y = x.double(), y.double()
+    high_prec = torch.float32 if x.device.type == 'mps' else torch.float64
+    x, y = x.to(high_prec), y.to(high_prec)
     unit = l2norm(y, dim = -1)
 
     parallel = (x * unit).sum(dim = -1, keepdim = True) * unit
@@ -388,6 +390,9 @@ class SigLIP(Module):
         num_patches = (image_size // patch_size) ** 2
         dim_head = dim // heads
 
+        self.image_size = image_size
+        self.patch_size = patch_size
+
         self.to_patch_embed = nn.Sequential(
             nn.Conv2d(3, dim, kernel_size = patch_size, stride = patch_size),
             Rearrange('b c h w -> b (h w) c')
@@ -405,6 +410,10 @@ class SigLIP(Module):
         self.norm = norm_klass(dim, eps = norm_eps)
 
     def forward(self, x):
+        _, _, img_height, img_width = x.shape
+        if (img_height, img_width) != (self.image_size, self.image_size):
+            x = F.interpolate(x, size = (self.image_size, self.image_size), mode = 'bilinear', align_corners = False)
+
         x = self.to_patch_embed(x)
         num_patches = size(x, 'b [n] ...')
 
@@ -1397,11 +1406,13 @@ class PiZero(Module):
 
         # embedding
 
+        self.num_tokens = num_tokens
         self.token_emb = nn.Embedding(num_tokens, dim)
 
         # joint state tokens
         # projects to dim_action (aligned with PI weights)
 
+        self.dim_joint_state = dim_joint_state
         self.to_joint_state_tokens = nn.Linear(dim_joint_state, dim_action)
 
         self.dim_internal_state = default(dim_internal_state, dim_action)
@@ -1793,6 +1804,11 @@ class PiZero(Module):
         assert not self.is_critic, 'base model must not be a critic'
 
         orig_args, orig_kwargs = self._init_args_kwargs
+        orig_kwargs = dict(orig_kwargs)
+
+        if isinstance(orig_kwargs.get('vit'), Module):
+            orig_kwargs['vit'] = deepcopy(orig_kwargs['vit'])
+
         actor = PiZero(*orig_args, **orig_kwargs, **kwargs)
 
         # load all possible shared parameters except for output head to logits (for histogram loss)
@@ -1812,6 +1828,10 @@ class PiZero(Module):
 
         orig_args, orig_kwargs = self._init_args_kwargs
         orig_kwargs = {**orig_kwargs, **kwargs}
+
+        if isinstance(orig_kwargs.get('vit'), Module):
+            orig_kwargs['vit'] = deepcopy(orig_kwargs['vit'])
+
         critic = PiZero(*orig_args, **orig_kwargs)
 
         # load all possible shared parameters except for output head to logits (for histogram loss)
@@ -2419,6 +2439,8 @@ class PiZero(Module):
                 visual_tokens = rearrange(visual_tokens, 'b f n d -> b (f n) d')
         elif exists(self.vit):
             assert images.ndim in {4, 5}
+            if images.dtype == torch.uint8:
+                images = images.float().div_(127.5).sub_(1.)
             is_multiple_images = is_shape(images, 'b c f h w')
 
             if is_multiple_images:
@@ -2462,10 +2484,19 @@ class PiZero(Module):
             reward_tokens = repeat(self.null_reward_token, 'd -> b 1 d', b = batch_size) if self.reward_tokens_dropout_prob > 0. else empty
 
         if self.has_task_cond:
+            if isinstance(task_id, int) and task_id < 0:
+                task_id = None
             if exists(task_id):
                 if isinstance(task_id, int):
                     task_id = full((batch_size,), task_id, device = device)
-                task_token = self.task_emb(task_id)
+                valid_task = (task_id >= 0) & (task_id < self.task_emb.num_embeddings)
+                safe_task_id = task_id.clamp(0, self.task_emb.num_embeddings - 1)
+                task_token = self.task_emb(safe_task_id)
+                if not valid_task.all():
+                    null_tok = repeat(self.null_task_token, 'd -> b d', b = batch_size)
+                    task_token = torch.where(valid_task.unsqueeze(-1), task_token, null_tok)
+                if task_token.ndim == 2:
+                    task_token = rearrange(task_token, 'b d -> b 1 d')
             else:
                 task_token = repeat(self.null_task_token, 'd -> b 1 d', b = batch_size)
         else:
@@ -4056,7 +4087,9 @@ class PiZeroSix(Module):
 
         if exists(self.pretrain_data):
             num_episodes = pretrain_data.num_episodes
-            task_ids = np.unique(pretrain_data.meta_data['task_id'][:num_episodes]).tolist()
+            raw_task_ids = np.unique(pretrain_data.meta_data['task_id'][:num_episodes]).tolist()
+            valid_task_ids = [tid for tid in raw_task_ids if tid >= 0]
+            task_ids = valid_task_ids if len(valid_task_ids) > 0 else list(range(len(self.task_strings)))
         else:
             task_ids = list(range(len(self.task_strings)))
 
@@ -4065,18 +4098,91 @@ class PiZeroSix(Module):
 
         assert all([0 <= task_id < len(self.task_strings) for task_id in task_ids]), 'invalid task_id discovered in replay buffer'
 
-        self.task_id_name = {task_id: self.task_strings[task_id] for task_id in task_ids}
+        ordered_task_ids = list(dict.fromkeys([*task_ids, *range(len(self.task_strings))]))
+        self.task_id_name = {task_id: self.task_strings[task_id] for task_id in ordered_task_ids}
         self.task_name_id = {task_name: task_id for task_id, task_name in self.task_id_name.items()}
 
         # create all folders if not exist
 
         self.task_workspaces = dict()
 
-        for task_id, task_name in self.task_id_name.items():
+        for task_id in task_ids:
+            task_name = self.task_id_name[task_id]
             task_workspace_folder = self.workspace_folder / task_name
             task_workspace_folder.mkdir(exist_ok = True)
 
             self.task_workspaces[task_id] = task_workspace_folder
+
+    def add_task(
+        self,
+        task_name: str,
+        task_config: dict | TaskConfig
+    ) -> int:
+        if isinstance(task_config, dict):
+            task_config = TaskConfig(**task_config)
+
+        self.config.tasks[task_name] = task_config
+        if task_name not in self.task_name_id:
+            task_id = len(self.task_strings)
+            self.task_strings.append(task_name)
+            self.task_id_name[task_id] = task_name
+            self.task_name_id[task_name] = task_id
+        else:
+            task_id = self.task_name_id[task_name]
+
+        task_workspace_folder = self.workspace_folder / task_name
+        task_workspace_folder.mkdir(exist_ok = True, parents = True)
+        self.task_workspaces[task_id] = task_workspace_folder
+        return task_id
+
+    def _resolve_task(self, task_id_or_name: int | str) -> tuple[int, str]:
+        if isinstance(task_id_or_name, int):
+            assert task_id_or_name in self.task_id_name
+            return task_id_or_name, self.task_id_name[task_id_or_name]
+
+        assert task_id_or_name in self.task_name_id
+        return self.task_name_id[task_id_or_name], task_id_or_name
+
+    def _build_filter_meta(
+        self,
+        experiences: ReplayBuffer,
+        task_id: int | None = None,
+        exclude_invalidated: bool = True
+    ) -> dict[str, Any] | None:
+        filter_meta: dict[str, Any] = {}
+        if exists(task_id):
+            filter_meta['task_id'] = task_id
+        if exclude_invalidated:
+            for key in ('invalidated_episode', 'invalidated'):
+                if key in experiences.meta_data:
+                    filter_meta[key] = False
+        return filter_meta or None
+
+    def _critic_io_fields(
+        self,
+        experience: ReplayBuffer | Dataset,
+        include_returns: bool = False
+    ) -> tuple[list[str], dict[str, str]]:
+        if not isinstance(experience, ReplayBuffer):
+            return (
+                ['images', 'text', 'internal', 'actions_last_step'],
+                dict(text = 'token_ids', internal = 'joint_state', actions_last_step = 'actions')
+            )
+
+        action_field = 'actions_last_step' if 'actions_last_step' in experience.fieldnames else 'actions'
+        joint_field = 'proprio' if ('proprio' in experience.fieldnames and 'internal' not in experience.fieldnames) else 'internal'
+        req_fields = ['images', 'text', joint_field, action_field]
+        if include_returns and 'returns' in experience.fieldnames:
+            req_fields.append('returns')
+        return req_fields, dict(text = 'token_ids', **{joint_field: 'joint_state', action_field: 'actions'})
+
+    def _ensure_task_workspace(self, task_id: int) -> Path:
+        if task_id not in self.task_workspaces:
+            task_name = self.task_id_name[task_id]
+            task_workspace_folder = self.workspace_folder / task_name
+            task_workspace_folder.mkdir(exist_ok = True, parents = True)
+            self.task_workspaces[task_id] = task_workspace_folder
+        return self.task_workspaces[task_id]
 
     def print(self, *args, **kwargs):
         return self.accelerate.print(*args, **kwargs)
@@ -4111,8 +4217,9 @@ class PiZeroSix(Module):
         assert self.pretrained_actor_path.exists(), 'pretrained actor does not exist in the workspace'
         assert self.pretrained_critic_path.exists(), 'pretrained critic does not exist in the workspace'
 
-        actor_weights = torch.load(str(self.pretrained_actor_path), weights_only = True)
-        critic_weights = torch.load(str(self.pretrained_critic_path), weights_only = True)
+        device = actor.device
+        actor_weights = torch.load(str(self.pretrained_actor_path), map_location = device, weights_only = True)
+        critic_weights = torch.load(str(self.pretrained_critic_path), map_location = device, weights_only = True)
 
         actor.load_state_dict(actor_weights)
         critic.load_state_dict(critic_weights)
@@ -4151,22 +4258,21 @@ class PiZeroSix(Module):
         if isinstance(folder, str):
             folder = Path(folder)
 
-        folder.mkdir(exist_ok = True, parents = True)
-
         actor_path = folder / 'actor.pt'
         critic_path = folder / 'critic.pt'
 
-        assert overwrite or not actor_path.exists()
-        assert overwrite or not critic_path.exists()
+        assert actor_path.exists(), f'actor checkpoint does not exist at {actor_path}'
+        assert critic_path.exists(), f'critic checkpoint does not exist at {critic_path}'
 
-        actor_state_dict = torch.load(str(actor_path), weights_only = True)
-        critic_state_dict = torch.load(str(critic_path), weights_only = True)
+        device = actor.device
+        actor_state_dict = torch.load(str(actor_path), map_location = device, weights_only = True)
+        critic_state_dict = torch.load(str(critic_path), map_location = device, weights_only = True)
 
         actor.load_state_dict(actor_state_dict)
         critic.load_state_dict(critic_state_dict)
 
     def get_last_task_finetune_folder(self, task_id):
-        task_workspace = self.task_workspaces[task_id]
+        task_workspace = self._ensure_task_workspace(task_id)
 
         finetune_ids = [int(folder.name) for folder in task_workspace.glob('*/') if folder.name.isdigit()]
 
@@ -4176,44 +4282,114 @@ class PiZeroSix(Module):
 
         return task_workspace / str(finetune_id)
 
+    @contextmanager
+    def _maybe_freeze_vlm(
+        self,
+        model: PiZero,
+        freeze_vlm: bool = False
+    ):
+        if not freeze_vlm:
+            yield [p for p in model.parameters() if p.requires_grad]
+            return
+
+        trainable: set[nn.Parameter] = set()
+
+        if model.is_critic:
+            for attr in ('to_critic_value', 'to_joint_state_tokens', 'to_action_tokens', 'to_time_cond', 'to_action_time_fuse', 'final_actions_norm'):
+                mod = getattr(model, attr, None)
+                if isinstance(mod, Module):
+                    trainable.update(mod.parameters())
+            for cond_pair in model.cond_layers:
+                trainable.update(cond_pair.parameters())
+            for attn, _, actions_ff, _, _ in model.layers:
+                for attr in ('to_actions_qkv', 'to_actions_out', 'to_actions_gate'):
+                    mod = getattr(attn, attr, None)
+                    if isinstance(mod, Module):
+                        trainable.update(mod.parameters())
+                trainable.update(actions_ff.parameters())
+        else:
+            trainable.update(model.action_params_for_evolution())
+            for attr in ('to_joint_state_tokens', 'to_time_cond', 'to_action_time_fuse', 'final_actions_norm', 'to_value_expert', 'to_value_expert_tokens'):
+                mod = getattr(model, attr, None)
+                if isinstance(mod, Module):
+                    trainable.update(mod.parameters())
+            for cond_pair in model.cond_layers:
+                trainable.update(cond_pair.parameters())
+
+        prev_flags = {p: p.requires_grad for p in model.parameters()}
+
+        for p in model.parameters():
+            p.requires_grad = p in trainable
+
+        try:
+            yield [p for p in model.parameters() if p.requires_grad]
+        finally:
+            for p, flag in prev_flags.items():
+                p.requires_grad = flag
+
     def pretrain(
         self,
         num_train_steps_actor = 100,
         num_train_steps_critic = 100,
-        batch_size = 4
+        batch_size = 4,
+        lr = 3e-4,
+        weight_decay = 1e-2,
+        max_grad_norm = 0.5,
+        grad_accum_steps = 1,
+        freeze_vlm = False,
+        on_step = None,
+        cancel_event = None
     ):
         assert exists(self.pretrain_data)
 
         pretrain_data = self.pretrain_data
-        
+
         # Create temporary meta-buffer for pretraining
-        
+
+        has_expert_segment = 'expert_segment' in pretrain_data.data
+        meta_fields_def = dict(
+            value = 'float',
+            advantages = 'float',
+            returns = 'float',
+            advantage_quantiles = 'float',
+        )
+        if has_expert_segment:
+            meta_fields_def['expert_segment'] = 'bool'
+
         values_and_advantages = ReplayBuffer(
             self.workspace_folder / 'pretrain_values_and_advantages',
             max_episodes = pretrain_data.num_episodes,
             max_timesteps = pretrain_data.max_timesteps,
-            fields = dict(
-                value = 'float',
-                advantages = 'float',
-                returns = 'float',
-                advantage_quantiles = 'float'
-            ),
+            fields = meta_fields_def,
             meta_fields = dict(
                 task_id = 'int'
             ),
             overwrite = True
         )
-        
+
         values_and_advantages.meta_data['task_id'][:] = pretrain_data.meta_data['task_id'][:pretrain_data.num_episodes]
         values_and_advantages.episode_lens[:] = pretrain_data.episode_lens[:pretrain_data.num_episodes]
         values_and_advantages.num_episodes = pretrain_data.num_episodes
+        if has_expert_segment:
+            values_and_advantages.data['expert_segment'][:pretrain_data.num_episodes] = pretrain_data.data['expert_segment'][:pretrain_data.num_episodes]
 
         dataset = self.dataset(pretrain_data, return_indices = True)
         joined_dataset = JoinedReplayDataset([dataset], values_and_advantages)
 
         self.calculate_return_or_advantages_(dataset, type = 'returns', mode = 'pretrain', destination_buffer = values_and_advantages)
 
-        self.train_value_network(joined_dataset, num_train_steps = num_train_steps_critic, batch_size = batch_size)
+        critic_res = self.train_value_network(
+            joined_dataset,
+            num_train_steps = num_train_steps_critic,
+            batch_size = batch_size,
+            lr = lr,
+            weight_decay = weight_decay,
+            max_grad_norm = max_grad_norm,
+            grad_accum_steps = grad_accum_steps,
+            freeze_vlm = freeze_vlm,
+            on_step = on_step,
+            cancel_event = cancel_event,
+        )
 
         self.update_buffer_values_(dataset, batch_size = batch_size, destination_buffer = values_and_advantages)
 
@@ -4221,9 +4397,28 @@ class PiZeroSix(Module):
 
         self.set_advantage_quantiles_(values_and_advantages)
 
-        self.train_policy_network(joined_dataset, num_train_steps = num_train_steps_actor, batch_size = batch_size)
+        actor_res = self.train_policy_network(
+            joined_dataset,
+            num_train_steps = num_train_steps_actor,
+            batch_size = batch_size,
+            lr = lr,
+            weight_decay = weight_decay,
+            max_grad_norm = max_grad_norm,
+            grad_accum_steps = grad_accum_steps,
+            freeze_vlm = freeze_vlm,
+            on_step = on_step,
+            cancel_event = cancel_event,
+        )
 
         self.save_pretrained()
+
+        return dict(
+            actor_loss = actor_res['loss'],
+            critic_loss = critic_res['loss'],
+            actor_steps = actor_res['steps'],
+            critic_steps = critic_res['steps'],
+            num_episodes = int(pretrain_data.num_episodes),
+        )
 
     def sft(
         self,
@@ -4231,40 +4426,47 @@ class PiZeroSix(Module):
         num_train_steps_actor = 100,
         num_train_steps_critic = 100,
         batch_size = 4,
-        recalculate_advantages_with_finetuned_critic = False
+        recalculate_advantages_with_finetuned_critic = False,
+        lr = 3e-4,
+        weight_decay = 1e-2,
+        max_grad_norm = 0.5,
+        grad_accum_steps = 1,
+        freeze_vlm = False,
+        overwrite = False,
+        on_step = None,
+        cancel_event = None
     ):
         assert exists(self.pretrain_data)
 
-        if isinstance(task_id_or_name, int):
-            task_id = task_id_or_name
-            assert task_id in self.task_id_name
-            task_name = self.task_id_name[task_id]
+        task_id, task_name = self._resolve_task(task_id_or_name)
+
+        task_workspace = self._ensure_task_workspace(task_id)
+
+        # makes sure it does not already exist unless overwrite is requested
+
+        sft_workspace = task_workspace / '0'
+
+        assert overwrite or not sft_workspace.exists()
+
+        # starts from pretrained (snapshot attached pretrained weights if not yet saved)
+
+        if self.pretrained_actor_path.exists() and self.pretrained_critic_path.exists():
+            self.load_pretrained()
         else:
-            task_name = task_id_or_name
-            assert task_name in self.task_name_id
-            task_id = self.task_name_id[task_name]
+            self.save_pretrained()
 
-        task_workspace = self.task_workspaces[task_id]
-
-        # makes sure it does not already exist
-
-        sft_workspace = task_workspace / "0"
-
-        assert not sft_workspace.exists()
-
-        # starts from pretrained
-
-        self.load_pretrained()
-
-        # sft only for the task
+        # sft only for the task (fallback to all valid episodes if pretrain_data has none assigned to task_id yet)
 
         pretrain_data = self.pretrain_data
-        dataset = self.dataset(pretrain_data, task_id = task_id)
-        
+        if self._count_matching_episodes(pretrain_data, task_id = task_id) > 0:
+            dataset = self.dataset(pretrain_data, task_id = task_id)
+        else:
+            dataset = self.dataset(pretrain_data)
+
         # Create temporary meta-buffer for SFT
-        
+
         num_episodes = len(dataset.valid_episodes)
-        
+
         values_and_advantages = ReplayBuffer(
             task_workspace.parent / f'.{task_id}_sft_values_and_advantages',
             max_episodes = num_episodes,
@@ -4280,77 +4482,131 @@ class PiZeroSix(Module):
             ),
             overwrite = True
         )
-        
+
         values_and_advantages.meta_data['task_id'][:] = pretrain_data.meta_data['task_id'][dataset.valid_episodes]
         values_and_advantages.episode_lens[:] = pretrain_data.episode_lens[dataset.valid_episodes]
         values_and_advantages.num_episodes = num_episodes
 
         joined_dataset = JoinedReplayDataset([dataset], values_and_advantages)
 
-        # Initial returns (likely still using pre-trained critic values stored in meta-buffer if we were 1:1, but here we calculate fresh)
+        # Initial returns
         self.calculate_return_or_advantages_(dataset, type = 'returns', mode = 'pretrain', destination_buffer = values_and_advantages)
 
-        self.train_value_network(joined_dataset, task_id = task_id, num_train_steps = num_train_steps_critic, batch_size = batch_size)
+        critic_res = self.train_value_network(
+            joined_dataset,
+            task_id = task_id,
+            num_train_steps = num_train_steps_critic,
+            batch_size = batch_size,
+            lr = lr,
+            weight_decay = weight_decay,
+            max_grad_norm = max_grad_norm,
+            grad_accum_steps = grad_accum_steps,
+            freeze_vlm = freeze_vlm,
+            on_step = on_step,
+            cancel_event = cancel_event,
+        )
 
         if recalculate_advantages_with_finetuned_critic:
             self.update_buffer_values_(dataset, batch_size = batch_size, task_id = task_id, destination_buffer = values_and_advantages)
             self.calculate_return_or_advantages_(dataset, type = 'advantages', mode = 'finetune', destination_buffer = values_and_advantages)
             self.set_advantage_quantiles_(values_and_advantages)
 
-        self.train_policy_network(joined_dataset, advantage_quantile = 1., task_id = task_id, num_train_steps = num_train_steps_actor, batch_size = batch_size)
+        actor_res = self.train_policy_network(
+            joined_dataset,
+            advantage_quantile = 1.,
+            task_id = task_id,
+            num_train_steps = num_train_steps_actor,
+            batch_size = batch_size,
+            lr = lr,
+            weight_decay = weight_decay,
+            max_grad_norm = max_grad_norm,
+            grad_accum_steps = grad_accum_steps,
+            freeze_vlm = freeze_vlm,
+            on_step = on_step,
+            cancel_event = cancel_event,
+        )
 
-        self.save(sft_workspace)
+        self.save(sft_workspace, overwrite = True)
+
+        return dict(
+            task_name = task_name,
+            task_id = task_id,
+            iter_id = 0,
+            actor_loss = actor_res['loss'],
+            critic_loss = critic_res['loss'],
+            actor_steps = actor_res['steps'],
+            critic_steps = critic_res['steps'],
+            num_episodes = int(num_episodes),
+        )
 
     def recap_finetune(
         self,
         task_id_or_name: int | str,
         num_train_steps_actor = 100,
         num_train_steps_critic = 100,
-        batch_size = 4
+        batch_size = 4,
+        lr = 3e-4,
+        weight_decay = 1e-2,
+        max_grad_norm = 0.5,
+        grad_accum_steps = 1,
+        freeze_vlm = False,
+        on_step = None,
+        cancel_event = None
     ):
-        assert exists(self.pretrain_data)
+        task_id, task_name = self._resolve_task(task_id_or_name)
 
-        if isinstance(task_id_or_name, int):
-            task_id = task_id_or_name
-            assert task_id in self.task_id_name
-            task_name = self.task_id_name[task_id]
-        else:
-            task_name = task_id_or_name
-            assert task_name in self.task_name_id
-            task_id = self.task_name_id[task_name]
+        task_workspace = self._ensure_task_workspace(task_id)
 
-        task_workspace = self.task_workspaces[task_id]
-
-        pretrain_data = self.pretrain_data
-
-        all_data_folders = [*task_workspace.glob('*/data.*/')]
-        assert len(all_data_folders) > 0, f'no experiences generated yet through rollouts with environment'
+        all_data_folders = sorted([
+            data_dir
+            for data_dir in task_workspace.glob('*/data.*/')
+            if (data_dir / 'metadata.pkl').exists() or (data_dir / 'metadata.json').exists()
+        ])
+        assert len(all_data_folders) > 0, 'no experiences generated yet through rollouts with environment'
 
         all_rollout_data = [ReplayBuffer.from_folder(data_dir) for data_dir in all_data_folders]
 
-        dataset_fields = ['images', 'text', 'internal', 'actions', 'actions_last_step']
+        source_buffers = []
+        if exists(self.pretrain_data):
+            source_buffers.append((self.pretrain_data, task_id))
+        for data in all_rollout_data:
+            source_buffers.append((data, None))
 
-        all_datasets = [
-            self.dataset(pretrain_data, task_id = task_id, fields = dataset_fields, return_indices = True),
-            *[self.dataset(data, fields = dataset_fields, return_indices = True) for data in all_rollout_data]
-        ]
+        has_actions_last_step = all('actions_last_step' in buf.fieldnames for buf, _ in source_buffers)
+        dataset_fields = ['images', 'text', 'internal', 'actions']
+        if has_actions_last_step:
+            dataset_fields.append('actions_last_step')
+
+        all_datasets = []
+        for buf, filter_tid in source_buffers:
+            if self._count_matching_episodes(buf, task_id = filter_tid) == 0:
+                continue
+            ds = self.dataset(buf, task_id = filter_tid, fields = dataset_fields, return_indices = True)
+            if len(ds.valid_episodes) > 0:
+                all_datasets.append(ds)
+
+        assert len(all_datasets) > 0, 'no valid (non-invalidated) episodes available for recap_finetune'
 
         num_meta_episodes = sum(len(d.valid_episodes) for d in all_datasets)
         max_timesteps = max([d.replay_buffer.max_timesteps for d in all_datasets])
+        any_expert_segment = any('expert_segment' in d.replay_buffer.data for d in all_datasets)
 
         # 2. Create/Prepare values_and_advantages buffer
         meta_buffer_path = task_workspace / 'values_and_advantages'
-        
+        va_fields = dict(
+            value = 'float',
+            advantages = 'float',
+            returns = 'float',
+            advantage_quantiles = 'float',
+        )
+        if any_expert_segment:
+            va_fields['expert_segment'] = 'bool'
+
         values_and_advantages = ReplayBuffer(
             meta_buffer_path,
             max_episodes = num_meta_episodes,
             max_timesteps = max_timesteps,
-            fields = dict(
-                value = 'float',
-                advantages = 'float',
-                returns = 'float',
-                advantage_quantiles = 'float'
-            ),
+            fields = va_fields,
             meta_fields = dict(
                 task_id = 'int'
             ),
@@ -4359,12 +4615,16 @@ class PiZeroSix(Module):
 
         values_and_advantages.num_episodes = num_meta_episodes
 
-        # Populate meta data in values_and_advantages
+        # Populate meta data (and expert_segment mask if present) in values_and_advantages
         offset = 0
         for d in all_datasets:
             num_episodes = len(d.valid_episodes)
             values_and_advantages.meta_data['task_id'][offset:offset+num_episodes] = d.replay_buffer.meta_data['task_id'][d.valid_episodes]
             values_and_advantages.episode_lens[offset:offset+num_episodes] = d.replay_buffer.episode_lens[d.valid_episodes]
+            if any_expert_segment and 'expert_segment' in d.replay_buffer.data:
+                src_exp = d.replay_buffer.data['expert_segment'][d.valid_episodes]
+                _, src_timesteps = src_exp.shape
+                values_and_advantages.data['expert_segment'][offset:offset + num_episodes, :src_timesteps] = src_exp
             offset += num_episodes
 
         # 3. Step 1: Calculate initial returns based on current critic
@@ -4376,7 +4636,18 @@ class PiZeroSix(Module):
 
         # 4. Step 2: Train critic using JoinedReplayDataset
         joined_dataset = JoinedReplayDataset(all_datasets, values_and_advantages)
-        self.train_value_network(joined_dataset, num_train_steps = num_train_steps_critic, batch_size = batch_size)
+        critic_res = self.train_value_network(
+            joined_dataset,
+            num_train_steps = num_train_steps_critic,
+            batch_size = batch_size,
+            lr = lr,
+            weight_decay = weight_decay,
+            max_grad_norm = max_grad_norm,
+            grad_accum_steps = grad_accum_steps,
+            freeze_vlm = freeze_vlm,
+            on_step = on_step,
+            cancel_event = cancel_event,
+        )
 
         # 5. Step 3: Update values and advantages with NEW critic
         offset = 0
@@ -4385,35 +4656,74 @@ class PiZeroSix(Module):
             self.calculate_return_or_advantages_(d, type = 'advantages', mode = 'finetune', destination_buffer = values_and_advantages, destination_episode_offset = offset)
             offset += len(d.valid_episodes)
 
-        # 6. Step 4: Set continuous advantage quantiles per task
+        # 6. Step 4: Set continuous advantage quantiles per task (pins expert_segment to 1.0)
         self.set_advantage_quantiles_(values_and_advantages)
 
         # 7. Step 5: Train actor
-        self.train_policy_network(joined_dataset, num_train_steps = num_train_steps_actor, batch_size = batch_size)
+        actor_res = self.train_policy_network(
+            joined_dataset,
+            num_train_steps = num_train_steps_actor,
+            batch_size = batch_size,
+            lr = lr,
+            weight_decay = weight_decay,
+            max_grad_norm = max_grad_norm,
+            grad_accum_steps = grad_accum_steps,
+            freeze_vlm = freeze_vlm,
+            on_step = on_step,
+            cancel_event = cancel_event,
+        )
 
         # 8. Save next version
         finetune_ids = [int(folder.name) for folder in task_workspace.glob('*/') if folder.name.isdigit()]
-        finetune_id = max(finetune_ids)
+        finetune_id = max(finetune_ids) if len(finetune_ids) > 0 else -1
         next_recap_iter_id = finetune_id + 1
 
-        self.save(task_workspace / str(next_recap_iter_id))
+        self.save(task_workspace / str(next_recap_iter_id), overwrite = True)
+
+        return dict(
+            task_name = task_name,
+            task_id = task_id,
+            iter_id = next_recap_iter_id,
+            actor_loss = actor_res['loss'],
+            critic_loss = critic_res['loss'],
+            actor_steps = actor_res['steps'],
+            critic_steps = critic_res['steps'],
+            num_episodes = int(num_meta_episodes),
+        )
+
+    def _count_matching_episodes(
+        self,
+        experiences: ReplayBuffer,
+        task_id: int | None = None,
+        exclude_invalidated: bool = True
+    ) -> int:
+        num_eps = int(experiences.num_episodes)
+        if num_eps <= 0:
+            return 0
+        mask = np.ones((num_eps,), dtype = bool)
+        mask &= experiences.episode_lens[:num_eps] > 0
+        if exists(task_id) and 'task_id' in experiences.meta_data:
+            mask &= experiences.meta_data['task_id'][:num_eps] == task_id
+        if exclude_invalidated and 'invalidated_episode' in experiences.meta_data:
+            mask &= ~experiences.meta_data['invalidated_episode'][:num_eps].astype(bool)
+        if exclude_invalidated and 'invalidated' in experiences.meta_data:
+            mask &= ~experiences.meta_data['invalidated'][:num_eps].astype(bool)
+        return int(mask.sum())
 
     def dataset(
         self,
         experiences: ReplayBuffer,
-        task_id: int | None = None, 
+        task_id: int | None = None,
         fields: list[str] | None = None,
         return_indices = False,
-        fieldname_map: dict[str, str] | None = None
+        fieldname_map: dict[str, str] | None = None,
+        exclude_invalidated: bool = True
     ):
-        filter_meta = dict(task_id = task_id) if exists(task_id) else None
-
-        if exists(fields):
-            fields = tuple(fields)
+        filter_meta = self._build_filter_meta(experiences, task_id = task_id, exclude_invalidated = exclude_invalidated)
 
         return experiences.dataset(
             timestep_level = True,
-            fields = fields,
+            fields = tuple(fields) if exists(fields) else None,
             filter_meta = filter_meta,
             return_indices = return_indices,
             include_metadata = False,
@@ -4431,27 +4741,22 @@ class PiZeroSix(Module):
         fields: list[str] | None = None,
         return_indices = False,
         fieldname_map: dict[str, str] | None = None,
+        exclude_invalidated: bool = True,
         **dl_kwargs
-
     ) -> DataLoader:
 
         if isinstance(experiences, ReplayBuffer):
-            filter_meta = dict(task_id = task_id) if exists(task_id) else None
+            filter_meta = self._build_filter_meta(experiences, task_id = task_id, exclude_invalidated = exclude_invalidated)
 
-            if exists(fields):
-                fields = tuple(fields)
-
-            dataloader = experiences.dataloader(
+            return experiences.dataloader(
                 batch_size = batch_size,
                 timestep_level = True,
-                fields = fields,
+                fields = tuple(fields) if exists(fields) else None,
                 filter_meta = filter_meta,
                 return_indices = return_indices,
                 fieldname_map = fieldname_map,
                 **dl_kwargs
             )
-
-            return dataloader
 
         dataset = experiences
 
@@ -4466,7 +4771,7 @@ class PiZeroSix(Module):
 
     def train_value_network(
         self,
-        experience: ReplayBuffer,
+        experience: ReplayBuffer | Dataset,
         num_train_steps: int,
         optim_klass = AdamAtan2,
         task_id: int | None = None,
@@ -4474,53 +4779,96 @@ class PiZeroSix(Module):
         lr = 3e-4,
         weight_decay = 1e-2,
         max_grad_norm = 0.5,
+        grad_accum_steps = 1,
+        freeze_vlm = False,
         dl_kwargs: dict = dict(),
-        optim_kwargs: dict = dict()
+        optim_kwargs: dict = dict(),
+        on_step = None,
+        cancel_event = None
     ):
-
-        optim = optim_klass(self.unwrapped_critic.parameters(), lr = lr, weight_decay = weight_decay, **optim_kwargs)
+        req_fields, fmap = self._critic_io_fields(experience, include_returns = True)
 
         dataloader = self.dataloader(
             experience,
             batch_size = batch_size,
             task_id = task_id,
-            fields = ['images', 'text', 'internal', 'actions_last_step'], # Critic is conditioned on actions_last_step
-            fieldname_map = dict(
-                text = 'token_ids',
-                internal = 'joint_state',
-                actions_last_step = 'actions'
-            ),
+            fields = req_fields,
+            fieldname_map = fmap,
             **dl_kwargs
         )
 
         model = self.agent.critic
-        critic_loss_fn = model.to_critic_value.loss_fn
+        model.train()
+        critic_loss_fn = self.unwrapped_critic.to_critic_value.loss_fn
+        grad_accum_steps = max(1, int(grad_accum_steps))
 
-        dataloader, optim = self.accelerate.prepare(dataloader, optim)
+        loss_history = []
+        last_loss = 0.
+        steps_done = 0
+        cancelled = False
 
-        dl_iter = cycle(dataloader)
+        with self._maybe_freeze_vlm(self.unwrapped_critic, freeze_vlm = freeze_vlm) as trainable_params:
+            optim = optim_klass(trainable_params, lr = lr, weight_decay = weight_decay, **optim_kwargs)
+            dataloader, optim = self.accelerate.prepare(dataloader, optim)
+            dl_iter = cycle(dataloader)
 
-        for _ in range(num_train_steps):
+            max_attempts = max(num_train_steps * grad_accum_steps * 8, num_train_steps + 16)
+            accum = 0
+            accum_loss = 0.
 
-            batch_dict = next(dl_iter)
+            for _ in range(max_attempts):
+                if steps_done >= num_train_steps:
+                    break
+                if exists(cancel_event) and cancel_event.is_set():
+                    cancelled = True
+                    break
 
-            batch_dict.pop('task_id', None)
-            returns = batch_dict.pop('returns')
+                batch_dict = next(dl_iter)
 
-            pred_value, logits = model(task_id = task_id, **batch_dict)
+                for key in ('task_id', '_indices', 'value', 'advantages', 'advantage_quantiles', 'expert_segment', 'terminated', 'invalidated', 'reward'):
+                    batch_dict.pop(key, None)
+                if 'actions' not in batch_dict and 'actions_last_step' in batch_dict:
+                    batch_dict['actions'] = batch_dict.pop('actions_last_step')
+                else:
+                    batch_dict.pop('actions_last_step', None)
+                returns = batch_dict.pop('returns')
 
-            cross_entropy_loss = critic_loss_fn(logits, returns, reduction = 'mean')
+                finite_mask = torch.isfinite(returns)
+                if not finite_mask.any():
+                    continue
+                if not finite_mask.all():
+                    returns = returns[finite_mask]
+                    batch_dict = {k: (v[finite_mask] if torch.is_tensor(v) and v.shape[0] == finite_mask.shape[0] else v) for k, v in batch_dict.items()}
 
-            self.accelerate.backward(cross_entropy_loss)
+                pred_value, logits = model(task_id = task_id, **batch_dict)
 
-            self.accelerate.clip_grad_norm_(model.parameters(), max_grad_norm)
+                cross_entropy_loss = critic_loss_fn(logits, returns, reduction = 'mean')
 
-            self.print(f'value loss: {cross_entropy_loss.item():.3f}')
+                self.accelerate.backward(cross_entropy_loss / grad_accum_steps)
+                accum_loss += float(cross_entropy_loss.item())
+                accum += 1
 
-            optim.step()
-            optim.zero_grad()
+                if accum < grad_accum_steps:
+                    continue
+
+                self.accelerate.clip_grad_norm_(trainable_params, max_grad_norm)
+
+                last_loss = accum_loss / grad_accum_steps
+                loss_history.append(last_loss)
+                steps_done += 1
+                accum = 0
+                accum_loss = 0.
+
+                self.print(f'value loss: {last_loss:.3f}')
+
+                optim.step()
+                optim.zero_grad()
+
+                if exists(on_step):
+                    on_step(dict(step = steps_done, total_steps = num_train_steps, loss = last_loss))
 
         self.print('value network training complete')
+        return dict(loss = last_loss, steps = steps_done, cancelled = cancelled, loss_history = loss_history)
 
     def train_policy_network(
         self,
@@ -4533,56 +4881,119 @@ class PiZeroSix(Module):
         lr = 3e-4,
         weight_decay = 1e-2,
         max_grad_norm = 0.5,
+        grad_accum_steps = 1,
+        freeze_vlm = False,
         dl_kwargs: dict = dict(),
-        optim_kwargs: dict = dict()
+        optim_kwargs: dict = dict(),
+        on_step = None,
+        cancel_event = None
     ):
-        optim = optim_klass(self.unwrapped_actor.parameters(), lr = lr, weight_decay = weight_decay, **optim_kwargs)
+        has_value_expert = self.unwrapped_actor.has_value_expert
 
-        fields = default(dl_kwargs.get('fields'), [
-            'images',
-            'text',
-            'internal',
-            'actions',
-            'actions_last_step'
-        ])
+        if isinstance(experience, ReplayBuffer):
+            joint_field = 'proprio' if ('proprio' in experience.fieldnames and 'internal' not in experience.fieldnames) else 'internal'
+            default_fields = ['images', 'text', joint_field, 'actions']
+            if 'actions_last_step' in experience.fieldnames:
+                default_fields.append('actions_last_step')
+            if has_value_expert and 'returns' in experience.fieldnames:
+                default_fields.append('returns')
+            fields = default(dl_kwargs.get('fields'), default_fields)
+            fmap = dict(text = 'token_ids')
+            fmap[joint_field] = 'joint_state'
+        else:
+            fields = default(dl_kwargs.get('fields'), [
+                'images',
+                'text',
+                'internal',
+                'actions',
+                'actions_last_step'
+            ])
+            fmap = None
 
         if not exists(advantage_quantile) and isinstance(experience, ReplayBuffer) and 'advantage_quantiles' in experience.fieldnames:
             fields = [*fields, 'advantage_quantiles']
+
+        dl_call_kwargs = {k: v for k, v in dl_kwargs.items() if k != 'fields'}
+        if exists(fmap) and 'fieldname_map' not in dl_call_kwargs:
+            dl_call_kwargs['fieldname_map'] = fmap
 
         dataloader = self.dataloader(
             experience,
             batch_size = batch_size,
             task_id = task_id,
             fields = fields,
-            **dl_kwargs
+            **dl_call_kwargs
         )
 
         model = self.agent.actor
+        model.train()
+        grad_accum_steps = max(1, int(grad_accum_steps))
 
-        dataloader, optim = self.accelerate.prepare(dataloader, optim)
+        loss_history = []
+        last_loss = 0.
+        steps_done = 0
+        cancelled = False
 
-        dl_iter = cycle(dataloader)
+        with self._maybe_freeze_vlm(self.unwrapped_actor, freeze_vlm = freeze_vlm) as trainable_params:
+            optim = optim_klass(trainable_params, lr = lr, weight_decay = weight_decay, **optim_kwargs)
+            dataloader, optim = self.accelerate.prepare(dataloader, optim)
+            dl_iter = cycle(dataloader)
 
-        for _ in range(num_train_steps):
+            max_attempts = max(num_train_steps * grad_accum_steps * 8, num_train_steps + 16)
+            accum = 0
+            accum_loss = 0.
 
-            batch_dict = next(dl_iter)
+            for _ in range(max_attempts):
+                if steps_done >= num_train_steps:
+                    break
+                if exists(cancel_event) and cancel_event.is_set():
+                    cancelled = True
+                    break
 
-            for key in ('task_id', 'value', 'advantages', 'returns'):
-                batch_dict.pop(key, None)
+                batch_dict = next(dl_iter)
 
-            if exists(advantage_quantile):
-                batch_dict['advantage_quantiles'] = advantage_quantile
+                for key in ('task_id', 'value', 'advantages', '_indices', 'actions_last_step', 'expert_segment', 'terminated', 'invalidated', 'reward'):
+                    batch_dict.pop(key, None)
 
-            loss, *_ = model(task_id = task_id, **batch_dict)
+                returns_t = batch_dict.pop('returns', None)
+                if has_value_expert and exists(returns_t) and torch.isfinite(returns_t).all():
+                    batch_dict['returns'] = returns_t
 
-            self.accelerate.backward(loss)
+                if exists(advantage_quantile):
+                    batch_dict['advantage_quantiles'] = advantage_quantile
+                elif 'advantage_quantiles' in batch_dict:
+                    adv_q = batch_dict['advantage_quantiles']
+                    finite_mask = torch.isfinite(adv_q)
+                    if not finite_mask.any():
+                        continue
+                    if not finite_mask.all():
+                        batch_dict = {k: (v[finite_mask] if torch.is_tensor(v) and v.shape[0] == finite_mask.shape[0] else v) for k, v in batch_dict.items()}
 
-            self.accelerate.clip_grad_norm_(model.parameters(), max_grad_norm)
+                loss, *_ = model(task_id = task_id, **batch_dict)
 
-            optim.step()
-            optim.zero_grad()
+                self.accelerate.backward(loss / grad_accum_steps)
+                accum_loss += float(loss.item())
+                accum += 1
+
+                if accum < grad_accum_steps:
+                    continue
+
+                self.accelerate.clip_grad_norm_(trainable_params, max_grad_norm)
+
+                last_loss = accum_loss / grad_accum_steps
+                loss_history.append(last_loss)
+                steps_done += 1
+                accum = 0
+                accum_loss = 0.
+
+                optim.step()
+                optim.zero_grad()
+
+                if exists(on_step):
+                    on_step(dict(step = steps_done, total_steps = num_train_steps, loss = last_loss))
 
         self.print('policy network training complete')
+        return dict(loss = last_loss, steps = steps_done, cancelled = cancelled, loss_history = loss_history)
 
     @beartype
     @torch.no_grad()
@@ -4592,40 +5003,59 @@ class PiZeroSix(Module):
         batch_size = 16,
         task_id: int | None = None,
         destination_buffer: ReplayBuffer | None = None,
-        destination_episode_offset: int = 0
+        destination_episode_offset: int = 0,
+        episode_ids: list[int] | None = None,
+        return_uncertainties: bool = False
     ):
         self.agent.eval()
         critic = self.agent.critic
-        device = critic.device
+        unwrapped_critic = self.unwrapped_critic
+        device = unwrapped_critic.device
+
+        req_fields, fmap = self._critic_io_fields(experiences, include_returns = False)
 
         dataloader = self.dataloader(
             experiences,
             batch_size = batch_size,
             task_id = task_id,
-            fields = ['images', 'text', 'internal', 'actions_last_step'],
-            fieldname_map = dict(
-                text = 'token_ids',
-                internal = 'joint_state',
-                actions_last_step = 'actions'
-            ),
+            fields = req_fields,
+            fieldname_map = fmap,
             return_indices = True,
+            exclude_invalidated = False,
             shuffle = False
         )
 
         dataloader = self.accelerate.prepare(dataloader)
 
         dest_buffer = default(destination_buffer, experiences if isinstance(experiences, ReplayBuffer) else experiences.replay_buffer)
+        allowed_episodes = set(episode_ids) if exists(episode_ids) else None
+        ep_std_acc: dict[int, list[float]] = {}
 
         for batch in dataloader:
             indices = batch.pop('_indices')
-            batch_size = size(indices, '[b] ...')
+            if exists(allowed_episodes):
+                keep = [idx for idx, (ep_i, _) in enumerate(indices) if int(ep_i.item()) in allowed_episodes]
+                if not keep:
+                    continue
+                keep_t = torch.tensor(keep, device = indices.device, dtype = torch.long)
+                indices = indices[keep_t]
+                batch = {k: (v[keep_t] if torch.is_tensor(v) else v) for k, v in batch.items()}
+
+            cur_batch_size = size(indices, '[b] ...')
 
             batch = tree_map_tensor(batch, lambda t: t.to(device))
 
-            batch['times'] = torch.ones((batch_size,), device = device)
+            batch['times'] = torch.ones((cur_batch_size,), device = device)
 
             batch.pop('task_id', None)
-            values, _ = critic(task_id = task_id, **batch)
+            values, logits = critic(task_id = task_id, **batch)
+
+            pred_stds = None
+            if return_uncertainties and hasattr(unwrapped_critic, 'to_critic_value') and hasattr(unwrapped_critic.to_critic_value, 'bins'):
+                probs = logits.softmax(dim = -1)
+                bins = unwrapped_critic.to_critic_value.bins.to(probs)
+                variance = ((bins.unsqueeze(0) - values.unsqueeze(-1)).square() * probs).sum(dim = -1).clamp_min(0.)
+                pred_stds = variance.sqrt().detach().cpu().tolist()
 
             for i, (episode_id, timestep_index) in enumerate(indices):
 
@@ -4638,9 +5068,15 @@ class PiZeroSix(Module):
                 else:
                     dest_episode_id = episode_id
 
-                dest_buffer.data['value'][dest_episode_id.item(), timestep_index.item()] = values[i].item()
+                ep_int = int(dest_episode_id.item())
+                dest_buffer.data['value'][ep_int, int(timestep_index.item())] = values[i].item()
+                if exists(pred_stds):
+                    ep_std_acc.setdefault(ep_int, []).append(float(pred_stds[i]))
 
         dest_buffer.flush()
+
+        if return_uncertainties:
+            return {ep_int: float(np.mean(vals)) for ep_int, vals in ep_std_acc.items() if vals}
 
     @beartype
     def invalidate_(
@@ -4692,28 +5128,38 @@ class PiZeroSix(Module):
         type: Literal['returns', 'advantages', 'returns_and_advantages'] = 'returns_and_advantages',
         gamma = 1.,
         lam = 0.95,
-        mode: Literal['pretrain', 'finetune'] = 'finetune',
+        mode: Literal['pretrain', 'finetune', 'gae', 'mc'] = 'finetune',
         use_accelerated = None,
         destination_buffer: ReplayBuffer | None = None,
-        destination_episode_offset: int = 0
+        destination_episode_offset: int = 0,
+        episode_ids: list[int] | None = None,
+        lookahead: int | None = None
     ):
 
         is_dataset = hasattr(experiences, 'replay_buffer')
         buffer = experiences.replay_buffer if is_dataset else experiences
         dest_buffer = default(destination_buffer, buffer)
 
-        episode_ids = experiences.valid_episodes if is_dataset else range(buffer.num_episodes)
+        target_episode_ids = (
+            episode_ids
+            if exists(episode_ids)
+            else (experiences.valid_episodes if is_dataset else range(buffer.num_episodes))
+        )
 
-        for i, episode_id in enumerate(episode_ids):
+        for i, episode_id in enumerate(target_episode_ids):
 
             episode_len = buffer.episode_lens[episode_id].item()
+            if episode_len <= 0:
+                continue
 
             dest_episode_id = destination_episode_offset + i if exists(destination_buffer) else episode_id
 
-
             values = dest_buffer.data['value'][dest_episode_id, :episode_len]
             rewards = buffer.data['reward'][episode_id, :episode_len]
-            terminated = buffer.data['terminated'][episode_id, :episode_len]
+            if 'terminated' in buffer.data:
+                terminated = buffer.data['terminated'][episode_id, :episode_len].copy()
+            else:
+                terminated = np.zeros((episode_len,), dtype = bool)
 
             # extra insurance once moved to batched
 
@@ -4723,26 +5169,36 @@ class PiZeroSix(Module):
 
             rewards, values, terminated = map(from_numpy, (rewards, values, terminated))
 
+            if type == 'returns' and torch.isnan(values).any():
+                values = torch.nan_to_num(values, nan = 0.)
+
             # get lookahead for task
 
-            lookahead = -1
+            resolved_lookahead = -1
 
-            if exists(self.config):
-                task_id = buffer.meta_data['task_id'][episode_id]
-                task_str = self.task_strings[task_id]
-                task_config = self.config.tasks[task_str]
-                lookahead = getattr(task_config, mode).advantage_lookahead
+            if exists(lookahead):
+                resolved_lookahead = lookahead
+            elif mode == 'gae':
+                resolved_lookahead = -1
+            elif mode == 'mc':
+                resolved_lookahead = -1
+            elif exists(self.config) and 'task_id' in buffer.meta_data:
+                task_id = int(buffer.meta_data['task_id'][episode_id])
+                if 0 <= task_id < len(self.task_strings):
+                    task_str = self.task_strings[task_id]
+                    task_config = self.config.tasks[task_str]
+                    resolved_lookahead = getattr(task_config, mode).advantage_lookahead
 
             # calculate advantage depending on lookahead
 
-            has_lookahead = lookahead > 0
+            has_lookahead = resolved_lookahead > 0 and mode != 'gae'
 
             advantages, _ = calc_generalized_advantage_estimate(
                 rewards = rewards,
                 values = values,
                 masks = ~terminated,
                 gamma = gamma,
-                lam = 1. if has_lookahead else lam,
+                lam = 1. if (has_lookahead or mode == 'mc') else lam,
                 use_accelerated = use_accelerated
             )
 
@@ -4750,11 +5206,11 @@ class PiZeroSix(Module):
 
             if has_lookahead:
 
-                lookahead = min(lookahead, size(advantages, '... [t]'))
+                clamped_lookahead = min(resolved_lookahead, size(advantages, '... [t]'))
 
-                gamma_nth_step = gamma ** lookahead
+                gamma_nth_step = gamma ** clamped_lookahead
 
-                future_advantages = F.pad(advantages, (0, lookahead), value = 0.)[lookahead:]
+                future_advantages = F.pad(advantages, (0, clamped_lookahead), value = 0.)[clamped_lookahead:]
 
                 advantages = advantages - gamma_nth_step * future_advantages
 
@@ -4793,11 +5249,21 @@ class PiZeroSix(Module):
             episode_lens = from_numpy(buffer.episode_lens[:num_episodes])
             episode_ids = arange(num_episodes)
 
+        invalidated_ep = torch.zeros((num_episodes,), dtype = torch.bool)
+        for inv_key in ('invalidated_episode', 'invalidated'):
+            if inv_key in buffer.meta_data:
+                inv_vals = from_numpy(buffer.meta_data[inv_key][episode_ids if is_dataset else slice(0, num_episodes)]).bool()
+                invalidated_ep = invalidated_ep | inv_vals
+
+        has_expert_segment = 'expert_segment' in buffer.data
         max_timesteps = buffer.max_timesteps
 
         for task_id in all_task_ids.unique().tolist():
 
-            task_mask = all_task_ids == task_id
+            task_mask = (all_task_ids == task_id) & (~invalidated_ep)
+
+            if not task_mask.any():
+                continue
 
             task_episode_indices = torch.where(task_mask)[0]
             task_episode_ids = episode_ids[task_mask]
@@ -4831,29 +5297,61 @@ class PiZeroSix(Module):
             if total_samples == 0:
                 continue
 
-            if total_samples > num_advantages_sample:
-                randperm_indices = torch.randperm(total_samples)[:num_advantages_sample]
-                sampled_source_indices = indices[randperm_indices]
-                sampled_dest_indices = dest_indices[randperm_indices]
-            else:
-                sampled_source_indices = indices
-                sampled_dest_indices = dest_indices
-
             # if destination buffer is used, advantages might be stored there
             read_buffer = dest_buffer if exists(destination_buffer) else buffer
-            read_indices = sampled_dest_indices if exists(destination_buffer) else sampled_source_indices
-
-            advantages = einx.get_at('[e t], b [2] -> b', read_buffer.data['advantages'], read_indices)
-
-            # empirical advantage quantiles per task
             all_advantages = einx.get_at('[e t], b [2] -> b', read_buffer.data['advantages'], dest_indices)
-            sorted_advantages = advantages.sort().values
-            advantage_quantiles = torch.searchsorted(sorted_advantages, all_advantages, right = True).float() / sorted_advantages.numel()
 
-            # set it back for all indices
-            einx.set_at('[e t], b [2], b', dest_buffer.data['advantage_quantiles'], dest_indices, advantage_quantiles)
+            finite_mask = torch.isfinite(all_advantages)
+            if finite_mask.any():
+                valid_dest_indices = dest_indices[finite_mask]
+                valid_advantages = all_advantages[finite_mask]
+
+                if valid_advantages.numel() > num_advantages_sample:
+                    randperm_indices = torch.randperm(valid_advantages.numel())[:num_advantages_sample]
+                    ref_advantages = valid_advantages[randperm_indices]
+                else:
+                    ref_advantages = valid_advantages
+
+                sorted_advantages = ref_advantages.sort().values
+                advantage_quantiles = torch.searchsorted(sorted_advantages, valid_advantages, right = True).float() / sorted_advantages.numel()
+
+                einx.set_at('[e t], b [2], b', dest_buffer.data['advantage_quantiles'], valid_dest_indices, advantage_quantiles)
+
+            # expert intervention segments are pinned to 1.0 (ground-truth optimal advantage)
+            if has_expert_segment:
+                expert_flags = einx.get_at('[e t], b [2] -> b', buffer.data['expert_segment'], indices).bool()
+                if expert_flags.any():
+                    expert_dest_indices = dest_indices[expert_flags]
+                    ones = torch.ones((expert_dest_indices.shape[0],), dtype = torch.float32)
+                    einx.set_at('[e t], b [2], b', dest_buffer.data['advantage_quantiles'], expert_dest_indices, ones)
+
+        # clear quantiles for invalidated episodes so they cannot leak into policy training
+        if invalidated_ep.any():
+            for rel_idx in torch.where(invalidated_ep)[0].tolist():
+                dest_ep = destination_episode_offset + rel_idx if exists(destination_buffer) else int(episode_ids[rel_idx].item())
+                dest_buffer.data['advantage_quantiles'][dest_ep] = float('nan')
 
         dest_buffer.flush()
+
+    @beartype
+    def set_expert_segment_(
+        self,
+        experiences: ReplayBuffer,
+        episode_id: int,
+        start_timestep: int,
+        end_timestep: int,
+        value: bool = True
+    ):
+        assert 'expert_segment' in experiences.data, 'ReplayBuffer must define an `expert_segment` boolean field'
+        lo, hi = min(start_timestep, end_timestep), max(start_timestep, end_timestep)
+        experiences.data['expert_segment'][episode_id, lo:hi + 1] = bool(value)
+        if 'is_expert_intervention' in experiences.meta_data:
+            has_any = bool(experiences.data['expert_segment'][episode_id].any())
+            experiences.store_meta_datapoint(episode_id, name = 'is_expert_intervention', datapoint = has_any)
+        if value and 'advantage_quantiles' in experiences.data:
+            experiences.data['advantage_quantiles'][episode_id, lo:hi + 1] = 1.0
+        experiences.flush()
+        return experiences
 
     @beartype
     def set_episode_fail_(
@@ -4951,6 +5449,9 @@ class PiZeroSix(Module):
         task_id = -1,
         normalize_reward_by_steps = None,
         recap_step = 0, # starts at 0, in which case the logic will be the SFT step, before the proper binary advantage conditioning
+        advantage_quantile: float | None = None,
+        iter_id: int | None = None,
+        batch_prefix: str = 'data',
         **sampling_kwargs
 
     ) -> ReplayBuffer:
@@ -4974,9 +5475,14 @@ class PiZeroSix(Module):
             task_str = self.task_strings[task_id]
             task_config = self.config.tasks[task_str]
 
-            task_finetune_folder = self.get_last_task_finetune_folder(task_id)
-
-            self.load(task_finetune_folder)
+            if exists(iter_id):
+                task_finetune_folder = self._ensure_task_workspace(task_id) / str(iter_id)
+                task_finetune_folder.mkdir(exist_ok = True, parents = True)
+                if (task_finetune_folder / 'actor.pt').exists() and (task_finetune_folder / 'critic.pt').exists():
+                    self.load(task_finetune_folder)
+            else:
+                task_finetune_folder = self.get_last_task_finetune_folder(task_id)
+                self.load(task_finetune_folder)
 
         # default some task specific config
         # (1) the max episode length per task for normalizing the rewards
@@ -4987,18 +5493,25 @@ class PiZeroSix(Module):
 
         # (2) the task workspace path, where data is stored with folder names data.0, data.1, etc. for consecutive rollouts
 
-        if has_task:
-            assert not exists(experience_store_path)
+        if has_task and not exists(experience_store_path):
+            if batch_prefix == 'batch':
+                from time import time_ns
+                experience_store_path = task_finetune_folder / f'data.batch_{time_ns() // 1_000_000}'
+                experience_store_path.mkdir(parents = True, exist_ok = True)
+            else:
+                past_data = [
+                    int(file.name.split('.')[-1])
+                    for file in task_finetune_folder.glob('data.*/')
+                    if file.name.split('.')[-1].isdigit()
+                ]
 
-            past_data = [int(str(file).split('.')[-1]) for file in task_finetune_folder.glob("data.*/")]
+                last_rollout_id = max(past_data) if len(past_data) > 0 else -1
+                next_rollout_id = last_rollout_id + 1
 
-            last_rollout_id = max(past_data) if len(past_data) > 0 else -1
-            next_rollout_id = last_rollout_id + 1
-
-            experience_store_path = task_finetune_folder / f"data.{next_rollout_id}"
-            experience_store_path.mkdir()
-        else:
-            experience_store_path = './experiences'
+                experience_store_path = task_finetune_folder / f'data.{next_rollout_id}'
+                experience_store_path.mkdir(parents = True, exist_ok = True)
+        elif not has_task:
+            experience_store_path = default(experience_store_path, './experiences')
 
         # create the buffer for storing the data
 
@@ -5014,6 +5527,7 @@ class PiZeroSix(Module):
                 marked_timestep = ('int', (), -1),
                 recap_step     = ('int', (), -1),  # -1 stands for base pretraining dataset
                 invalidated_episode = 'bool',
+                is_expert_intervention = 'bool',
             ),
             fields = dict(
                 images      = ('float', (3, env.num_images, *env.image_shape)),
@@ -5023,11 +5537,17 @@ class PiZeroSix(Module):
                 actions     = ('float', (trajectory_length, actor.dim_action_input)),
                 actions_last_step = ('float', (trajectory_length, actor.dim_action_input)),
                 terminated  = 'bool',
-                invalidated = 'bool'
+                invalidated = 'bool',
+                expert_segment = 'bool',
             )
         )
 
-        # mock env
+        # execute rollouts in env
+
+        actor_device = actor.device
+        effective_sampling_kwargs = dict(sampling_kwargs)
+        if 'qgf_scale' in effective_sampling_kwargs and (not actor.has_value_expert or not effective_sampling_kwargs['qgf_scale']):
+            effective_sampling_kwargs.pop('qgf_scale', None)
 
         for _ in range(num_episodes):
 
@@ -5045,19 +5565,20 @@ class PiZeroSix(Module):
 
                 for _ in range(steps):
 
+                    device_states = to_device(states, actor_device)
                     sampled_actions, _ = temp_batch_dim(actor)(
-                        *states,
+                        *device_states,
                         trajectory_length = trajectory_length,
                         steps = flow_sampling_steps,
                         critic = critic,
-                        actions_last_step = actions_last_step,
+                        actions_last_step = actions_last_step.to(actor_device),
                         cond_scale = cond_scale,
                         task_id = task_id,
-                        advantage_quantiles = self.inference_advantage_quantile,
-                        **sampling_kwargs
+                        advantage_quantiles = default(advantage_quantile, self.inference_advantage_quantile),
+                        **effective_sampling_kwargs
                     )
 
-                    next_states, reward, truncated, terminated = env.step(sampled_actions)
+                    next_states, reward, truncated, terminated = env.step(sampled_actions.cpu())
 
                     images, text, internal, reward, terminated, actions = to_device([*states, reward, terminated, sampled_actions], torch.device('cpu'))
 
@@ -5071,11 +5592,12 @@ class PiZeroSix(Module):
                         text = text,
                         internal = internal,
                         reward = reward,
-                        actions = sampled_actions,
-                        actions_last_step = actions_last_step
+                        actions = actions,
+                        actions_last_step = actions_last_step,
+                        terminated = bool(terminated.item()) if torch.is_tensor(terminated) else bool(terminated)
                     )
 
-                    actions_last_step = sampled_actions.cpu()
+                    actions_last_step = actions
 
                     if truncated or terminated:
                         break
@@ -5083,6 +5605,24 @@ class PiZeroSix(Module):
         self.accelerate.wait_for_everyone()
 
         return experience_buffer
+
+    def create_labeller_app(
+        self,
+        env = None,
+        **kwargs
+    ):
+        from pi_zero_pytorch.labeller.app import create_app
+        return create_app(recap = self, env = env, **kwargs)
+
+    def serve_labeller(
+        self,
+        env = None,
+        host: str = '0.0.0.0',
+        port: int = 8000,
+        **kwargs
+    ):
+        from pi_zero_pytorch.labeller.main import launch_server
+        launch_server(recap = self, env = env, host = host, port = port, **kwargs)
 
 # fun
 

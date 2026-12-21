@@ -1,16 +1,20 @@
 import { state } from './state.js';
 import { apiFetch } from './api.js';
 import { renderChart } from './charts.js';
+import { setTelemetryTab } from './render.js';
 
 const proprioSection = document.getElementById('proprio-section');
 const proprioChartContainer = document.getElementById('proprio-chart-container');
 const proprioDimLabel = document.getElementById('proprio-dim-label');
 const proprioDimSelect = document.getElementById('proprio-dim-select');
+const proprioTabBtn = document.getElementById('telemetry-tab-proprio');
+const proprioTabBadge = document.getElementById('proprio-tab-badge');
 
 let proprioData = null;   // 2D array [T, D]
 let proprioNumDims = 0;
 let proprioDimNames = [];
 let currentProprioIdx = 0;
+let proprioAbort = null;
 
 function populateSelect() {
     if (!proprioDimSelect) return;
@@ -32,7 +36,7 @@ function updateProprioLabel() {
     }
 }
 
-function renderProprioChart() {
+export function renderProprioChart() {
     if (!proprioData || proprioNumDims === 0) return;
 
     const dimData = proprioData.map(t => t[currentProprioIdx]);
@@ -49,8 +53,13 @@ function renderProprioChart() {
 }
 
 export async function fetchProprio(filename) {
+    if (proprioAbort) proprioAbort.abort();
+    proprioAbort = new AbortController();
     try {
-        const data = await apiFetch(`/api/video/${encodeURIComponent(filename)}/proprio`);
+        const data = await apiFetch(
+            `/api/video/${encodeURIComponent(filename)}/proprio`,
+            { signal: proprioAbort.signal },
+        );
         if (data.proprio && data.num_dims > 0) {
             proprioData = data.proprio;
             proprioNumDims = data.num_dims;
@@ -58,6 +67,8 @@ export async function fetchProprio(filename) {
             currentProprioIdx = 0;
 
             proprioSection.classList.remove('hidden-element');
+            if (proprioTabBtn) proprioTabBtn.classList.remove('hidden-element');
+            if (proprioTabBadge) proprioTabBadge.textContent = `${proprioNumDims}D`;
             populateSelect();
             updateProprioLabel();
             renderProprioChart();
@@ -65,11 +76,16 @@ export async function fetchProprio(filename) {
             proprioData = null;
             proprioNumDims = 0;
             proprioSection.classList.add('hidden-element');
+            if (proprioTabBtn) proprioTabBtn.classList.add('hidden-element');
+            if (state.telemetryTab === 'proprio') setTelemetryTab('signals');
         }
-    } catch {
+    } catch (err) {
+        if (err && err.name === 'AbortError') return;
         proprioData = null;
         proprioNumDims = 0;
         proprioSection.classList.add('hidden-element');
+        if (proprioTabBtn) proprioTabBtn.classList.add('hidden-element');
+        if (state.telemetryTab === 'proprio') setTelemetryTab('signals');
     }
 }
 

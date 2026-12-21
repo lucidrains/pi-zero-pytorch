@@ -4,6 +4,7 @@ export const state = {
     videos: [],
     labels: {},          // filename -> label record from /api/labels
     tasks: [],
+    envs: [],
     activeVideo: null,
     activePlayers: [],   // multiple <video> elements when num_views > 1
     currentTimestep: 0,
@@ -12,7 +13,20 @@ export const state = {
     viewpointNames: {},
     activeFolders: [],   // RECAP folders loaded this session
     searchQuery: '',
+    filterMode: 'all',   // all | unlabelled | success | fail | expert | invalid
+    sortMode: 'name',    // name | unlabelled | uncertainty
+    autoAdvance: false,
+    segmentStart: null,  // pending expert intervention segment start frame
+    advantageStats: null,
+    canUndo: false,
+    canRedo: false,
     inspectorOpen: true,
+    leftRailTab: 'pipeline', // pipeline | episodes
+    telemetryTab: 'signals', // signals | proprio
+    inspectorTab: 'signals', // signals | actions
+    theme: 'light',          // light | dark
+    wsConnected: false,
+    activeJob: null,
     activeValueNetwork: null,
 };
 

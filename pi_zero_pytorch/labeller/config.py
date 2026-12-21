@@ -1,21 +1,14 @@
-import json
+from __future__ import annotations
+
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any
 
-DEFAULT_RECAP_CONFIG_PATH = Path(__file__).resolve().parent.parent / "recap_config.json"
+from pi_zero_pytorch.recap.schema import DEFAULT_RECAP_CONFIG_PATH, RecapProjectConfig
 
+def load_project_config(workspace: Path | None = None, config_path: Path | None = None) -> RecapProjectConfig:
+    return RecapProjectConfig.load(workspace = workspace, config_path = config_path)
 
-def load_recap_config(workspace: Optional[Path] = None, config_path: Optional[Path] = None) -> Dict[str, Any]:
-    """Load RECAP configuration with precedence: explicit path -> workspace config -> package default."""
-    candidates = []
-    if config_path is not None:
-        candidates.append(Path(config_path))
-    if workspace is not None:
-        candidates.append(Path(workspace) / "recap_config.json")
-    candidates.append(DEFAULT_RECAP_CONFIG_PATH)
+def load_recap_config(workspace: Path | None = None, config_path: Path | None = None) -> dict[str, Any]:
+    return load_project_config(workspace = workspace, config_path = config_path).to_raw_dict()
 
-    for candidate in candidates:
-        if candidate.exists() and candidate.is_file():
-            with open(candidate, encoding="utf-8") as f:
-                return json.load(f)
-    return {}
+__all__ = ['DEFAULT_RECAP_CONFIG_PATH', 'load_project_config', 'load_recap_config']

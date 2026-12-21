@@ -4,7 +4,13 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>π₀ Trajectory Labeller</title>
+    <title>π₀ RECAP Studio — Trajectory Labeller &amp; RL Framework</title>
+    <script>
+        try {
+            var _t = JSON.parse(localStorage.getItem('recap_studio.theme'));
+            if (_t === 'dark' || _t === 'light') document.documentElement.dataset.theme = _t;
+        } catch (e) {}
+    </script>
     <link rel="stylesheet" href="/ui/styles.css">
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -17,7 +23,7 @@
         <div class="loader-card">
             <div class="loader-brand">
                 <span class="brand-mark">π₀</span>
-                <span class="brand-title">Trajectory Labeller</span>
+                <span class="brand-title">RECAP Studio</span>
             </div>
             <div class="spinner"></div>
             <p id="loading-status" class="loader-status">Preparing trajectories…</p>
@@ -32,30 +38,35 @@
     <div id="error-notification-container" class="toast-container" aria-live="polite"></div>
 
     <div class="app-shell">
-        <!-- Single-row compact studio header (52px) -->
+        <!-- Minimal 52px studio header -->
         <header class="app-header">
             <div class="header-left">
                 <div class="brand">
                     <span class="brand-mark">π₀</span>
-                    <span class="logo">Labeller</span>
+                    <span class="logo">RECAP Studio</span>
                 </div>
                 <span id="mode-badge" class="pill pill-neutral">Standalone</span>
                 <span id="device-badge" class="pill pill-mono hidden-element"></span>
-                <button id="toggle-inspector-btn" class="icon-btn hidden-element" title="Toggle Inspector Panel">
-                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-                        <rect x="3" y="3" width="18" height="18" rx="2"></rect>
-                        <line x1="15" y1="3" x2="15" y2="21"></line>
+                <button id="mount-dataset-btn" class="btn-action btn-xs" title="Mount or Import Dataset (Videos, ReplayBuffer, HDF5, LeRobot)">
+                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path>
                     </svg>
+                    Dataset
                 </button>
+                <span id="live-status-pill" class="live-status-pill" title="Connecting to RECAP Studio server…">
+                    <span class="live-dot"></span>
+                    <span id="live-status-text" class="live-status-text"></span>
+                </span>
             </div>
 
             <div class="header-center header-info">
                 <span id="label-status-icon" class="status-pill-icon"></span>
                 <span class="filename" id="current-filename">No episode selected</span>
+                <span id="schema-badge" class="pill pill-mono hidden-element" title="Inferred Dataset Schema"></span>
                 <span class="pill pill-mono hidden-element" id="current-frames">0 frames</span>
                 <span id="label-time-container" class="pill pill-mono pill-accent hidden-element"></span>
                 <span id="intervention-badge" class="pill pill-violet" style="display: none;">
-                    <svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"></polygon></svg>
+                    <svg width="10" height="10" viewBox="0 0 24 24" fill="currentColor"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"></polygon></svg>
                     Expert
                 </span>
                 <span id="invalidated-badge" class="pill pill-danger hidden-element">Invalidated</span>
@@ -63,22 +74,22 @@
             </div>
 
             <div class="header-right">
-                <div class="action-group hidden-element" aria-label="Pipeline Calculations">
-                    <button id="calc-returns-btn" class="btn-action" title="Recalculate RECAP Returns">Returns</button>
-                    <button id="calc-value-btn" class="btn-action" title="Estimate Frame Values with Value Network">Value</button>
-                    <button id="calc-advantage-btn" class="btn-action" title="Calculate GAE Advantages">Advantage</button>
-                    <button id="calc-quantiles-btn" class="btn-action" title="Compute Continuous Advantage Quantiles across Buffer">Quantiles</button>
-                    <span id="stats-result" class="stats-result hidden-element"></span>
-                </div>
-
-                <div class="header-divider action-group-persistent hidden-element"></div>
+                <button id="cmd-palette-btn" class="cmd-trigger-btn" title="Command Palette (⌘K)">
+                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                        <circle cx="11" cy="11" r="8"></circle>
+                        <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+                    </svg>
+                    <kbd>⌘K</kbd>
+                </button>
 
                 <div class="action-group-persistent hidden-element">
-                    <button id="train-value-btn" class="btn-action btn-primary-inline pulse" title="Train Value Network on Labelled Returns">
+                    <button id="recap-dashboard-btn" class="btn-action" title="RECAP Progress Dashboard &amp; PiZeroSix Export">
                         <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                            <path d="M12 2v4M12 18v4M4.93 4.93l2.83 2.83M16.24 16.24l2.83 2.83M2 12h4M18 12h4M4.93 19.07l2.83-2.83M16.24 7.76l2.83-2.83"></path>
+                            <line x1="18" y1="20" x2="18" y2="10"></line>
+                            <line x1="12" y1="20" x2="12" y2="4"></line>
+                            <line x1="6" y1="20" x2="6" y2="14"></line>
                         </svg>
-                        Train Value
+                        Progress
                     </button>
                     <button id="export-btn" class="btn-action" title="Export Replay Buffer &amp; Labels as ZIP">
                         <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -90,6 +101,30 @@
                     </button>
                 </div>
 
+                <button id="toggle-inspector-btn" class="icon-btn hidden-element" title="Toggle Inspector Panel">
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                        <rect x="3" y="3" width="18" height="18" rx="2"></rect>
+                        <line x1="15" y1="3" x2="15" y2="21"></line>
+                    </svg>
+                </button>
+
+                <button id="theme-toggle-btn" class="icon-btn" title="Switch to Dark Mode" aria-pressed="false">
+                    <svg id="icon-theme-moon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
+                    </svg>
+                    <svg id="icon-theme-sun" class="hidden-element" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                        <circle cx="12" cy="12" r="5"></circle>
+                        <line x1="12" y1="1" x2="12" y2="3"></line>
+                        <line x1="12" y1="21" x2="12" y2="23"></line>
+                        <line x1="4.22" y1="4.22" x2="5.64" y2="5.64"></line>
+                        <line x1="18.36" y1="18.36" x2="19.78" y2="19.78"></line>
+                        <line x1="1" y1="12" x2="3" y2="12"></line>
+                        <line x1="21" y1="12" x2="23" y2="12"></line>
+                        <line x1="4.22" y1="19.78" x2="5.64" y2="18.36"></line>
+                        <line x1="18.36" y1="5.64" x2="19.78" y2="4.22"></line>
+                    </svg>
+                </button>
+
                 <button id="shortcuts-btn" class="icon-btn" title="Keyboard Shortcuts (?)">
                     <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
                         <circle cx="12" cy="12" r="10"></circle>
@@ -100,168 +135,236 @@
             </div>
         </header>
 
-        <!-- Main studio workspace -->
+        <!-- Clean 3-column studio workspace -->
         <main class="workspace-body">
-            <!-- Column 1: RECAP Workspace Sidebar (RECAP mode only) -->
-            <aside class="recap-sidebar" id="recap-sidebar" style="display: none;">
-                <div class="panel-header">
-                    <span class="panel-title">
-                        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                            <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon>
-                        </svg>
-                        RECAP Workspace
-                    </span>
-                    <button id="recap-refresh-btn" class="icon-btn-xs" title="Refresh Workspace State">
-                        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                            <polyline points="23 4 23 10 17 10"></polyline>
-                            <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path>
-                        </svg>
+            <!-- Column 1: Unified Left Rail (Pipeline | Episodes tabs) -->
+            <aside class="left-rail" id="left-rail">
+                <div class="rail-tabs hidden-element" id="rail-tabs" role="tablist">
+                    <button type="button" class="rail-tab active" data-rail-tab="pipeline" role="tab">Pipeline</button>
+                    <button type="button" class="rail-tab" data-rail-tab="episodes" role="tab">
+                        Episodes <span id="rail-episodes-count" class="rail-tab-badge">0</span>
                     </button>
                 </div>
 
-                <div class="panel-scroll">
-                    <!-- Generalist Status Card -->
-                    <div class="recap-status-card">
-                        <div class="recap-status-item">
-                            <span class="recap-status-label">Generalist Model</span>
-                            <span id="recap-generalist-status" class="recap-status-value fail">Not Ready</span>
+                <!-- Pane A: RECAP Pipeline -->
+                <div class="rail-pane recap-sidebar" id="recap-sidebar" style="display: none;">
+                    <div class="panel-header rail-subheader">
+                        <span class="panel-title">Workspace</span>
+                        <div class="panel-header-actions">
+                            <button id="btn-new-task" class="btn-recap-mini" title="Create New RECAP Task">+ Task</button>
+                            <button id="recap-refresh-btn" class="icon-btn-xs" title="Refresh Workspace State">
+                                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                                    <polyline points="23 4 23 10 17 10"></polyline>
+                                    <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path>
+                                </svg>
+                            </button>
                         </div>
-                        <button id="btn-pretrain" class="btn-recap-action">Start Pretraining</button>
                     </div>
 
-                    <!-- Policy Finetune Card -->
-                    <div class="recap-status-card">
-                        <div class="recap-status-item">
-                            <span class="recap-status-label">Finetuned Policy</span>
-                            <span id="recap-policy-status" class="recap-status-value fail">Not Ready</span>
+                    <div class="panel-scroll">
+                        <!-- Base Model Card -->
+                        <div class="recap-status-card">
+                            <div class="recap-status-item">
+                                <span class="recap-status-label">Base Model</span>
+                                <span id="recap-generalist-status" class="recap-status-value fail">Not Ready</span>
+                            </div>
+                            <p id="recap-generalist-meta" class="card-caption hidden-element"></p>
+                            <button id="btn-pretrain" class="btn-recap-action">Pretrain Base Model</button>
                         </div>
-                        <button id="btn-finetune-policy" class="btn-recap-action" disabled>Fine-tune Policy Network</button>
-                        <p class="card-caption">Trains small π₀ on continuous advantage quantiles.</p>
+
+                        <!-- Tasks & Iterations -->
+                        <div id="recap-task-list" class="recap-task-list"></div>
+
+                        <!-- Custom Training (collapsed by default to keep workspace focused) -->
+                        <details class="advanced-drawer" id="custom-training-drawer">
+                            <summary>Custom Training &amp; Critics</summary>
+                            <div class="advanced-drawer-body">
+                                <div class="recap-status-card">
+                                    <div class="recap-status-item">
+                                        <span class="recap-status-label">Policy Finetune</span>
+                                        <span id="recap-policy-status" class="recap-status-value fail">Not Ready</span>
+                                    </div>
+                                    <button id="btn-finetune-policy" class="btn-recap-action" disabled>Fine-tune Policy (π₀)</button>
+                                </div>
+
+                                <div class="recap-section">
+                                    <div class="section-title">
+                                        <span>Value Critics</span>
+                                        <button id="sidebar-train-btn" class="btn-recap-mini">Train</button>
+                                    </div>
+                                    <div id="recap-value-networks" class="recap-value-list"></div>
+                                </div>
+                            </div>
+                        </details>
                     </div>
+                </div>
 
-                    <!-- Tasks & Iterations -->
-                    <div id="recap-task-list" class="recap-task-list"></div>
-
-                    <!-- Value Networks -->
-                    <div class="recap-section">
-                        <div class="section-title">
-                            <span>Value Networks</span>
-                            <button id="sidebar-train-btn" class="btn-recap-mini">Train</button>
+                <!-- Pane B: Episodes List -->
+                <div class="rail-pane sidebar" id="rollouts-sidebar">
+                    <div class="panel-header rail-subheader">
+                        <span class="panel-title" id="episodes-pane-title">Labelled</span>
+                        <div class="panel-header-actions">
+                            <span id="rollout-progress-label" class="pill pill-mono pill-xs">0 / 0</span>
+                            <button id="next-unlabelled-btn" class="btn-recap-mini" title="Jump to Next Unlabelled Episode (N)">Next ○</button>
                         </div>
-                        <div id="recap-value-networks" class="recap-value-list"></div>
+                    </div>
+                    <div class="rollout-progress-track">
+                        <div id="rollout-progress-fill" class="rollout-progress-fill"></div>
+                    </div>
+                    <div class="sidebar-tools">
+                        <div class="search-box">
+                            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                                <circle cx="11" cy="11" r="8"></circle>
+                                <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+                            </svg>
+                            <input type="text" id="video-search-input" placeholder="Filter episodes…" autocomplete="off">
+                        </div>
+                        <div class="filter-chip-row" id="rollout-filter-chips">
+                            <button type="button" class="filter-chip active" data-filter="all">All</button>
+                            <button type="button" class="filter-chip" data-filter="unlabelled">Todo</button>
+                            <button type="button" class="filter-chip" data-filter="success">✓</button>
+                            <button type="button" class="filter-chip" data-filter="fail">✗</button>
+                            <button type="button" class="filter-chip" data-filter="expert">★</button>
+                            <button type="button" class="filter-chip" data-filter="invalid">Inv</button>
+                        </div>
+                        <div class="sort-row">
+                            <label for="rollout-sort-select">Sort</label>
+                            <select id="rollout-sort-select" class="sort-select">
+                                <option value="name">Name</option>
+                                <option value="unlabelled">Unlabelled First</option>
+                                <option value="uncertainty">Uncertainty ↓</option>
+                            </select>
+                        </div>
+                    </div>
+                    <div id="active-folders" class="active-folders"></div>
+                    <div class="panel-scroll">
+                        <ul id="video-list"></ul>
                     </div>
                 </div>
             </aside>
 
-            <!-- Column 2: Rollouts Episode List -->
-            <aside class="sidebar" id="rollouts-sidebar">
-                <div class="panel-header">
-                    <span class="panel-title">Rollouts</span>
-                    <span id="rollout-progress-label" class="pill pill-mono pill-xs">0 / 0</span>
-                </div>
-                <div class="rollout-progress-track">
-                    <div id="rollout-progress-fill" class="rollout-progress-fill"></div>
-                </div>
-                <div class="sidebar-tools">
-                    <div class="search-box">
-                        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                            <circle cx="11" cy="11" r="8"></circle>
-                            <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
-                        </svg>
-                        <input type="text" id="video-search-input" placeholder="Filter episodes…" autocomplete="off">
-                    </div>
-                </div>
-                <div id="active-folders" class="active-folders"></div>
-                <div class="panel-scroll">
-                    <ul id="video-list"></ul>
-                </div>
-            </aside>
-
-            <!-- Column 3: Center Stage (Player + Transport + Telemetry + Filmstrip) -->
+            <!-- Column 2: Serene Center Trajectory Workbench -->
             <section class="main-content" id="main-content">
-                <!-- Empty state (dynamically updated for Standalone vs RECAP) -->
+                <!-- Empty state -->
                 <div id="no-trajectories-msg" class="info-message">
                     <div class="empty-card">
                         <div class="empty-icon">
-                            <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                            <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
                                 <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path>
                             </svg>
                         </div>
                         <h2 id="empty-state-title">No trajectories loaded</h2>
-                        <p id="empty-state-desc">Launch with <code>--folder &lt;path&gt;</code> to label rollout videos.</p>
+                        <p id="empty-state-desc">Select a rollout batch from the Pipeline sidebar, or mount any local dataset directly.</p>
+                        <button id="empty-mount-btn" class="btn-primary" style="margin-top: 4px;">Mount / Import Dataset</button>
                         <div id="empty-recap-steps" class="empty-steps hidden-element">
-                            <div class="empty-step"><span class="step-num">1</span>Pretrain generalist</div>
-                            <div class="empty-step"><span class="step-num">2</span>Specialize task (SFT)</div>
-                            <div class="empty-step"><span class="step-num">3</span>Collect rollouts</div>
-                            <div class="empty-step"><span class="step-num">4</span>Click a dataset folder</div>
+                            <div class="empty-step"><span class="step-num">1</span>Load or pretrain model</div>
+                            <div class="empty-step"><span class="step-num">2</span>Run SFT (Iter 0)</div>
+                            <div class="empty-step"><span class="step-num">3</span>Collect rollouts &amp; label</div>
+                            <div class="empty-step"><span class="step-num">4</span>Iterate with RECAP</div>
                         </div>
                     </div>
                 </div>
 
                 <!-- Active episode stage -->
                 <div id="episode-workspace" class="episode-workspace hidden-element">
-                    <!-- Video Cinema Stage -->
+                    <!-- Unobstructed Multi-View Camera Stage -->
                     <div class="player-container">
                         <div class="video-wrapper">
-                            <video id="main-player" controls playsinline muted>
+                            <video id="main-player" playsinline muted>
                                 Your browser does not support the video tag.
                             </video>
                         </div>
                     </div>
 
-                    <!-- Synchronized Transport & Quick-Label Bar -->
-                    <div class="transport-bar">
-                        <div class="transport-left">
-                            <button id="play-pause-btn" class="transport-btn transport-btn-primary" title="Play / Pause (Space)">
-                                <svg id="icon-play" width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"></polygon></svg>
-                                <svg id="icon-pause" class="hidden-element" width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="4" width="4" height="16"></rect><rect x="14" y="4" width="4" height="16"></rect></svg>
-                            </button>
-                            <button id="step-prev-btn" class="transport-btn" title="Previous Frame (←)">
-                                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"></polyline></svg>
-                            </button>
-                            <button id="step-next-btn" class="transport-btn" title="Next Frame (→)">
-                                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"></polyline></svg>
-                            </button>
-                            <select id="playback-rate" class="rate-select" title="Playback Speed">
-                                <option value="0.25">0.25×</option>
-                                <option value="0.5">0.5×</option>
-                                <option value="1" selected>1.0×</option>
-                                <option value="2">2.0×</option>
-                            </select>
-                            <span id="frame-readout" class="frame-readout">T=0 / 0</span>
+                    <!-- Unified Prompt, Transport & Labelling Card -->
+                    <div class="controls-card">
+                        <div class="instruction-bar">
+                            <span class="instruction-label">Prompt</span>
+                            <input type="text" id="episode-instruction-input" class="instruction-input" placeholder="Language instruction (Enter to save)…">
+                            <span id="persistence-pill" class="pill pill-mono pill-xs" title="Auto-saved to recap_labels.json">Saved</span>
+                            <label class="auto-advance-label" title="Jump to next unlabelled episode after marking Success/Failure">
+                                <input type="checkbox" id="auto-advance-toggle">
+                                Auto-next
+                            </label>
                         </div>
 
-                        <div class="transport-right">
-                            <button id="quick-success-btn" class="quick-label-btn quick-success" title="Mark Success at current frame (S)">
-                                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"></polyline></svg>
-                                Success <kbd>S</kbd>
-                            </button>
-                            <button id="quick-fail-btn" class="quick-label-btn quick-fail" title="Mark Failure at current frame (F)">
-                                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
-                                Failure <kbd>F</kbd>
-                            </button>
-                            <button id="quick-intervene-btn" class="quick-label-btn quick-intervene" title="Mark Expert Intervention up to current frame (I)">
-                                <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"></polygon></svg>
-                                Intervene <kbd>I</kbd>
-                            </button>
-                            <button id="reset-btn" class="btn-reset" title="Reset Episode Labels (R)">
-                                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"></path><path d="M3 3v5h5"></path></svg>
-                            </button>
+                        <div class="transport-bar">
+                            <div class="transport-left">
+                                <button id="play-pause-btn" class="transport-btn transport-btn-primary" title="Play / Pause (Space)">
+                                    <svg id="icon-play" width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"></polygon></svg>
+                                    <svg id="icon-pause" class="hidden-element" width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="4" width="4" height="16"></rect><rect x="14" y="4" width="4" height="16"></rect></svg>
+                                </button>
+                                <button id="step-prev-btn" class="transport-btn" title="Previous Frame (←)">
+                                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"></polyline></svg>
+                                </button>
+                                <button id="step-next-btn" class="transport-btn" title="Next Frame (→)">
+                                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"></polyline></svg>
+                                </button>
+                                <select id="playback-rate" class="rate-select" title="Playback Speed">
+                                    <option value="0.25">0.25×</option>
+                                    <option value="0.5">0.5×</option>
+                                    <option value="1" selected>1.0×</option>
+                                    <option value="2">2.0×</option>
+                                </select>
+                                <span id="frame-readout" class="frame-readout">T=0 / 0</span>
+                            </div>
+
+                            <div class="transport-center">
+                                <button id="quick-success-btn" class="quick-label-btn quick-success" title="Mark Success at current frame (S)">
+                                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"></polyline></svg>
+                                    Success <kbd>S</kbd>
+                                </button>
+                                <button id="quick-fail-btn" class="quick-label-btn quick-fail" title="Mark Failure at current frame (F)">
+                                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
+                                    Fail <kbd>F</kbd>
+                                </button>
+                                <div class="seg-group" title="Mark Human Expert Intervention Segment">
+                                    <button id="seg-start-btn" class="quick-label-btn" title="Set Expert Segment Start ([)">
+                                        Seg [ <span id="seg-start-label"></span>
+                                    </button>
+                                    <button id="seg-end-btn" class="quick-label-btn quick-intervene" title="End Expert Segment at T (])">
+                                        ] ★
+                                    </button>
+                                    <button id="quick-intervene-btn" class="quick-label-btn quick-intervene" title="Mark 0..T Expert (I)">
+                                        ★ 0..T
+                                    </button>
+                                    <button id="clear-intervene-btn" class="transport-btn hidden-element" title="Clear Expert Segments">
+                                        ×
+                                    </button>
+                                </div>
+                                <button id="undo-btn" class="transport-btn" title="Undo (Z)" disabled>
+                                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 14 4 9 9 4"></polyline><path d="M20 20v-7a4 4 0 0 0-4-4H4"></path></svg>
+                                </button>
+                                <button id="redo-btn" class="transport-btn" title="Redo (Shift+Z)" disabled>
+                                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 14 20 9 15 4"></polyline><path d="M4 20v-7a4 4 0 0 1 4-4h12"></path></svg>
+                                </button>
+                                <button id="reset-btn" class="btn-reset" title="Reset Episode Labels (R)">
+                                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"></path><path d="M3 3v5h5"></path></svg>
+                                </button>
+                            </div>
                         </div>
                     </div>
 
-                    <!-- Synchronized Timeline & Telemetry Panel -->
+                    <!-- Compact Timeline & Tabbed Signals Panel -->
                     <div class="telemetry-panel">
                         <div class="timeline-header">
                             <div class="timeline-title-group">
                                 <span class="telemetry-label">Timeline</span>
                                 <span id="telemetry-readout" class="telemetry-readout">Click or drag to scrub frames</span>
                             </div>
-                            <div class="timeline-legend">
-                                <span class="legend-item"><i class="swatch swatch-success"></i>Success</span>
-                                <span class="legend-item"><i class="swatch swatch-fail"></i>Fail</span>
-                                <span class="legend-item"><i class="swatch swatch-quantile"></i>Quantile</span>
-                                <span class="legend-item"><i class="swatch swatch-expert"></i>Expert</span>
+                            <div class="telemetry-header-right">
+                                <div class="mini-tabs" id="telemetry-tabs" role="tablist">
+                                    <button type="button" class="mini-tab active" data-telemetry-tab="signals">RL Signals</button>
+                                    <button type="button" class="mini-tab hidden-element" id="telemetry-tab-proprio" data-telemetry-tab="proprio">
+                                        Joints <span id="proprio-tab-badge"></span>
+                                    </button>
+                                </div>
+                                <div class="action-group">
+                                    <button id="run-all-pipeline-btn" class="btn-action btn-xs btn-teal" title="Compute Returns, Values, Advantages &amp; Per-Task Quantiles across ALL episodes">
+                                        Run Signals
+                                    </button>
+                                    <span id="stats-result" class="stats-result hidden-element"></span>
+                                </div>
                             </div>
                         </div>
 
@@ -270,28 +373,53 @@
                             <div id="timeline-playhead" class="timeline-playhead"></div>
                         </div>
 
-                        <div id="value-chart-container" class="chart-container"></div>
-                        <div id="advantage-chart-container" class="chart-container"></div>
-
-                        <div id="proprio-section" class="proprio-section hidden-element">
-                            <div class="proprio-header">
-                                <span class="proprio-title">Joint State (Proprioception)</span>
-                                <div class="proprio-nav">
-                                    <button id="proprio-prev" class="proprio-nav-btn" title="Previous Joint">◀</button>
-                                    <select id="proprio-dim-select" class="proprio-select" aria-label="Select Joint Dimension"></select>
-                                    <span id="proprio-dim-label">Dim 0/0</span>
-                                    <button id="proprio-next" class="proprio-nav-btn" title="Next Joint">▶</button>
-                                </div>
+                        <div class="timeline-subrow">
+                            <span class="timeline-hint">Click or drag timeline to scrub</span>
+                            <div class="timeline-legend">
+                                <span class="legend-item"><i class="swatch swatch-success"></i>Success</span>
+                                <span class="legend-item"><i class="swatch swatch-fail"></i>Fail</span>
+                                <span class="legend-item"><i class="swatch swatch-quantile"></i>Quantile</span>
+                                <span class="legend-item"><i class="swatch swatch-expert"></i>Expert</span>
                             </div>
-                            <div id="proprio-chart-container" class="chart-container"></div>
+                        </div>
+
+                        <!-- Telemetry Pane 1: Side-by-side Value & Advantage + Distribution -->
+                        <div id="telemetry-pane-signals" class="telemetry-pane">
+                            <div class="charts-grid-2">
+                                <div id="value-chart-container" class="chart-container"></div>
+                                <div id="advantage-chart-container" class="chart-container"></div>
+                            </div>
+                            <div id="adv-histogram-section" class="adv-histogram-section hidden-element">
+                                <div class="proprio-header">
+                                    <span class="proprio-title">Dataset Advantage Distribution</span>
+                                    <span id="adv-histogram-meta" class="telemetry-readout"></span>
+                                </div>
+                                <div id="adv-histogram-chart" class="histogram-chart"></div>
+                            </div>
+                        </div>
+
+                        <!-- Telemetry Pane 2: Joint State (Proprioception) -->
+                        <div id="telemetry-pane-proprio" class="telemetry-pane hidden-element">
+                            <div id="proprio-section" class="proprio-section hidden-element">
+                                <div class="proprio-header">
+                                    <span class="proprio-title">Joint State (Proprioception)</span>
+                                    <div class="proprio-nav">
+                                        <button id="proprio-prev" class="proprio-nav-btn" title="Previous Joint">◀</button>
+                                        <select id="proprio-dim-select" class="proprio-select" aria-label="Select Joint Dimension"></select>
+                                        <span id="proprio-dim-label">Dim 0/0</span>
+                                        <button id="proprio-next" class="proprio-nav-btn" title="Next Joint">▶</button>
+                                    </div>
+                                </div>
+                                <div id="proprio-chart-container" class="chart-container"></div>
+                            </div>
                         </div>
                     </div>
 
-                    <!-- Virtualized Filmstrip Carousel -->
+                    <!-- Compact Filmstrip Carousel -->
                     <div class="carousel-section">
                         <div class="carousel-header">
                             <span class="telemetry-label">Filmstrip</span>
-                            <span id="carousel-hint" class="carousel-hint">Scroll or use ← / → to inspect frames</span>
+                            <span id="carousel-hint" class="carousel-hint">Click frame or ← / →</span>
                         </div>
                         <div class="carousel-container" id="carousel-container">
                             <div class="carousel-track" id="carousel-track"></div>
@@ -300,77 +428,126 @@
                 </div>
             </section>
 
-            <!-- Column 4: Unified Right Inspector (Parameters, Action Editor, Tasks) -->
+            <!-- Column 3: Clean Tabbed Right Inspector (Signals | Actions) -->
             <aside class="inspector-sidebar task-sidebar" id="inspector-sidebar">
                 <div class="panel-header">
                     <span class="panel-title">Inspector</span>
                     <span id="active-net-pill" class="pill pill-mono pill-xs" title="Active Value Network"></span>
                 </div>
 
+                <div class="rail-tabs inspector-tabs" id="inspector-tabs" role="tablist">
+                    <button type="button" class="rail-tab active" data-inspector-tab="signals" role="tab">Signals</button>
+                    <button type="button" class="rail-tab" data-inspector-tab="actions" role="tab">
+                        Actions <span id="actions-tab-badge" class="rail-tab-badge hidden-element"></span>
+                    </button>
+                </div>
+
                 <div class="panel-scroll inspector-scroll">
-                    <!-- Section 1: Pipeline & GAE Parameters -->
-                    <div class="inspector-card" id="pipeline-params-card">
-                        <div class="inspector-card-title">Pipeline Parameters</div>
-
-                        <div class="param-row">
-                            <div class="param-header">
-                                <label for="fail-penalty-input">Failure Penalty</label>
-                                <input type="number" id="fail-penalty-input" value="-50" step="1" class="param-num">
+                    <!-- Inspector Tab 1: Signals, Critic & Task -->
+                    <div id="inspector-pane-signals" class="inspector-pane">
+                        <div class="inspector-card" id="tasks-card">
+                            <div class="section-title" style="margin-bottom: 0;">
+                                <span>Task</span>
+                                <button id="inspector-new-task-btn" class="btn-recap-mini">+ New</button>
                             </div>
-                            <input type="range" id="fail-penalty-slider" min="-200" max="0" step="1" value="-50">
+                            <div id="task-list" class="task-list"></div>
                         </div>
 
-                        <div class="param-row">
-                            <div class="param-header">
-                                <label for="gae-gamma-input">γ (Discount Gamma)</label>
-                                <input type="number" id="gae-gamma-input" value="0.99" step="0.001" min="0.8" max="1.0" class="param-num">
-                            </div>
-                            <input type="range" id="gae-gamma-slider" min="0.8" max="1.0" step="0.001" value="0.99">
-                        </div>
+                        <div class="inspector-card" id="pipeline-params-card">
+                            <div class="inspector-card-title">Signal Pipeline</div>
 
-                        <div class="param-row">
-                            <div class="param-header">
-                                <label for="gae-lam-input">λ (GAE Lambda)</label>
-                                <input type="number" id="gae-lam-input" value="0.95" step="0.001" min="0.8" max="1.0" class="param-num">
+                            <div class="param-row">
+                                <div class="param-header">
+                                    <label for="adv-mode-select">Estimator</label>
+                                    <select id="adv-mode-select" class="param-select">
+                                        <option value="nstep">N-Step (π₀.₆)</option>
+                                        <option value="gae" selected>GAE (γ, λ)</option>
+                                        <option value="mc">Monte Carlo</option>
+                                    </select>
+                                </div>
                             </div>
-                            <input type="range" id="gae-lam-slider" min="0.8" max="1.0" step="0.001" value="0.95">
-                        </div>
 
-                        <div class="param-divider"></div>
-
-                        <div class="param-row">
-                            <div class="param-header">
-                                <label for="invalidate-cutoff-input">Invalidation Cutoff</label>
-                                <input type="number" id="invalidate-cutoff-input" value="0.0" step="0.01" min="-5.0" max="5.0" class="param-num">
+                            <div class="param-row" id="lookahead-param-row">
+                                <div class="param-header">
+                                    <label for="adv-lookahead-input">Lookahead N</label>
+                                    <input type="number" id="adv-lookahead-input" value="50" min="-1" max="1000" step="1" class="param-num">
+                                </div>
                             </div>
-                            <input type="range" id="invalidate-cutoff-slider" min="-5.0" max="1.0" step="0.01" value="0.0">
-                            <button id="invalidate-btn" class="btn-inspector-action" title="Invalidate episode if any advantage is at or below cutoff">Invalidate Below Cutoff</button>
+
+                            <div class="param-row">
+                                <div class="param-header">
+                                    <label for="fail-penalty-input">Failure Penalty</label>
+                                    <input type="number" id="fail-penalty-input" value="-10" step="1" class="param-num">
+                                </div>
+                                <input type="range" id="fail-penalty-slider" min="-200" max="0" step="1" value="-10">
+                            </div>
+
+                            <div class="param-row">
+                                <div class="param-header">
+                                    <label for="gae-gamma-input">γ (Gamma)</label>
+                                    <input type="number" id="gae-gamma-input" value="0.99" step="0.001" min="0.8" max="1.0" class="param-num">
+                                </div>
+                                <input type="range" id="gae-gamma-slider" min="0.8" max="1.0" step="0.001" value="0.99">
+                            </div>
+
+                            <div class="param-row">
+                                <div class="param-header">
+                                    <label for="gae-lam-input">λ (Lambda)</label>
+                                    <input type="number" id="gae-lam-input" value="0.95" step="0.001" min="0.8" max="1.0" class="param-num">
+                                </div>
+                                <input type="range" id="gae-lam-slider" min="0.8" max="1.0" step="0.001" value="0.95">
+                            </div>
+
+                            <div class="param-divider"></div>
+
+                            <div class="param-row">
+                                <div class="param-header">
+                                    <label for="invalidate-cutoff-input">Invalidation Cutoff</label>
+                                    <input type="number" id="invalidate-cutoff-input" value="0.0" step="0.01" min="-5.0" max="5.0" class="param-num">
+                                </div>
+                                <input type="range" id="invalidate-cutoff-slider" min="-5.0" max="1.0" step="0.01" value="0.0">
+                                <button id="invalidate-btn" class="btn-inspector-action" title="Invalidate episode if any advantage is at or below cutoff">Invalidate Below Cutoff</button>
+                            </div>
+
+                            <div class="param-divider"></div>
+
+                            <div class="manual-steps-grid">
+                                <button id="calc-returns-btn" class="btn-action btn-xs" title="Recalculate RECAP Returns">Returns</button>
+                                <button id="calc-value-btn" class="btn-action btn-xs" title="Estimate Frame Values">Value</button>
+                                <button id="calc-advantage-btn" class="btn-action btn-xs" title="Calculate Advantages">Adv</button>
+                                <button id="calc-quantiles-btn" class="btn-action btn-xs" title="Compute Quantiles">Quantiles</button>
+                            </div>
+
+                            <button id="train-value-btn" class="btn-inspector-primary" title="Train Distributional Critic on Labelled Returns">
+                                Train Value Critic
+                            </button>
                         </div>
                     </div>
 
-                    <!-- Section 2: Action Editor (shown when frame actions load) -->
-                    <div id="action-section" class="inspector-card action-section hidden-element">
-                        <div class="action-header">
-                            <span class="inspector-card-title">Action Editor</span>
-                            <div class="action-meta">
-                                <span id="action-timestep-label" class="pill pill-mono pill-xs">T=0</span>
-                                <button id="save-action-btn" class="btn-action btn-primary-inline btn-xs pulse">Save Action</button>
-                            </div>
+                    <!-- Inspector Tab 2: Action Editor -->
+                    <div id="inspector-pane-actions" class="inspector-pane hidden-element">
+                        <div id="action-empty-msg" class="recap-value-empty">
+                            No continuous action tensor available for this episode.
                         </div>
-                        <div id="action-controls-grid" class="action-controls-grid"></div>
-                    </div>
-
-                    <!-- Section 3: Task Assignment -->
-                    <div class="inspector-card" id="tasks-card">
-                        <div class="inspector-card-title">Tasks</div>
-                        <div id="task-list" class="task-list"></div>
+                        <div id="action-section" class="inspector-card action-section hidden-element">
+                            <div class="action-header">
+                                <span class="inspector-card-title" style="white-space: nowrap;">Action</span>
+                                <div class="action-meta">
+                                    <span id="action-timestep-label" class="pill pill-mono pill-xs">T=0</span>
+                                    <select id="action-chunk-offset" class="param-select-xs" title="Action Chunk Offset h"></select>
+                                    <button id="reset-action-btn" class="icon-btn-xs hidden-element" title="Discard unsaved action tweaks">↺</button>
+                                    <button id="save-action-btn" class="btn-action btn-primary-inline btn-xs">Save</button>
+                                </div>
+                            </div>
+                            <div id="action-controls-grid" class="action-controls-grid"></div>
+                        </div>
                     </div>
                 </div>
             </aside>
         </main>
     </div>
 
-    <!-- Global floating tooltip for charts and timeline -->
+    <!-- Global floating tooltip -->
     <div id="chart-tooltip" class="chart-tooltip"></div>
 
     <!-- Value Network Training Modal -->
@@ -379,39 +556,85 @@
             <div class="modal-header">
                 <div>
                     <h3 id="training-modal-title">Train Value Network</h3>
-                    <p class="modal-subtitle">Train a SigLIP + BinnedValueLayer critic on labelled returns.</p>
+                    <p class="modal-subtitle">Train a multi-view SigLIP + BinnedValueLayer distributional critic.</p>
                 </div>
                 <button class="modal-close-btn" data-close-modal="training-modal" aria-label="Close">×</button>
             </div>
 
             <div id="value-config-selection" class="config-selection">
                 <div class="config-option selected" data-config="mock">
-                    <span class="config-name">Mock (1-step fast)</span>
-                    <span class="config-detail">8 dim · 1L · 1H · 32px</span>
+                    <span class="config-name">Mock (1-step dry run)</span>
+                    <span class="config-detail">8d · 1L · 1H · 32px</span>
+                </div>
+                <div class="config-option" data-config="nano">
+                    <span class="config-name">Nano (fast CPU)</span>
+                    <span class="config-detail">32d · 2L · 4H · 64px</span>
                 </div>
                 <div class="config-option" data-config="small">
                     <span class="config-name">Small</span>
-                    <span class="config-detail">64 dim · 2L · 4H · 224px</span>
+                    <span class="config-detail">64d · 2L · 4H · 112px</span>
                 </div>
                 <div class="config-option" data-config="medium">
                     <span class="config-name">Medium</span>
-                    <span class="config-detail">128 dim · 4L · 8H · 224px</span>
-                </div>
-                <div class="config-option" data-config="large">
-                    <span class="config-name">Large</span>
-                    <span class="config-detail">256 dim · 6L · 8H · 224px</span>
+                    <span class="config-detail">128d · 4L · 8H · 224px</span>
                 </div>
             </div>
 
+            <details class="hyperparams-drawer" id="value-hp-drawer">
+                <summary>Hyperparameters &amp; Data Scope</summary>
+                <div class="form-grid-2">
+                    <label class="form-field">
+                        <span>Data Scope</span>
+                        <select id="val-data-scope">
+                            <option value="current">Current Mounted Dataset</option>
+                            <option value="task_all">All Task Iterations (RECAP)</option>
+                            <option value="workspace_all">Entire Workspace</option>
+                        </select>
+                    </label>
+                    <label class="form-field">
+                        <span>Epochs</span>
+                        <input type="number" id="val-epochs" value="10" min="1" max="200">
+                    </label>
+                    <label class="form-field">
+                        <span>Batch Size</span>
+                        <input type="number" id="val-batch-size" value="16" min="1" max="256">
+                    </label>
+                    <label class="form-field">
+                        <span>Learning Rate</span>
+                        <input type="number" id="val-lr" value="0.0003" step="0.0001" min="0.000001">
+                    </label>
+                    <label class="form-field">
+                        <span>Val Split</span>
+                        <input type="number" id="val-split" value="0.1" step="0.05" min="0" max="0.5">
+                    </label>
+                    <label class="form-field">
+                        <span>Optimizer</span>
+                        <select id="val-optimizer">
+                            <option value="adamw">AdamW</option>
+                            <option value="adam_atan2">AdamAtan2</option>
+                            <option value="adam">Adam</option>
+                        </select>
+                    </label>
+                </div>
+                <label class="checkbox-field">
+                    <input type="checkbox" id="val-exclude-inv" checked>
+                    Exclude invalidated episodes
+                </label>
+            </details>
+
             <div id="training-progress-view" class="training-progress-view hidden-element">
-                <div class="training-stats">
+                <div class="training-stats training-stats-3">
                     <div class="stat-item">
                         <span class="stat-label">Epoch</span>
                         <span id="train-epoch" class="stat-val">-</span>
                     </div>
                     <div class="stat-item">
-                        <span class="stat-label">Loss</span>
+                        <span class="stat-label">Train Loss</span>
                         <span id="train-loss" class="stat-val">-</span>
+                    </div>
+                    <div class="stat-item">
+                        <span class="stat-label">Val Loss</span>
+                        <span id="train-val-loss" class="stat-val">-</span>
                     </div>
                 </div>
                 <div id="train-sparkline" class="loss-sparkline"></div>
@@ -438,6 +661,7 @@
             </div>
 
             <div class="modal-actions">
+                <button id="btn-stop-train" class="btn-danger hidden-element">Stop</button>
                 <button id="btn-cancel-train" class="btn-secondary">Close</button>
                 <button id="btn-start-train" class="btn-primary">Start Training</button>
             </div>
@@ -450,31 +674,85 @@
             <div class="modal-header">
                 <div>
                     <h3 id="policy-modal-title">Fine-tune Policy Network</h3>
-                    <p class="modal-subtitle">Fine-tune π₀ with continuous advantage-quantile conditioning.</p>
+                    <p class="modal-subtitle">Fine-tune multi-view π₀ with continuous advantage-quantile conditioning.</p>
                 </div>
                 <button class="modal-close-btn" data-close-modal="policy-training-modal" aria-label="Close">×</button>
             </div>
 
             <div id="policy-config-selection" class="config-selection policy-config-selection">
                 <div class="config-option" data-config="mock">
-                    <span class="config-name">Mock (1-step fast)</span>
-                    <span class="config-detail">4 dim · 1L · 1H · 32px</span>
+                    <span class="config-name">Mock (1-step dry run)</span>
+                    <span class="config-detail">8d · 1L · 1H · 32px</span>
+                </div>
+                <div class="config-option" data-config="nano">
+                    <span class="config-name">Nano π₀ (fast CPU)</span>
+                    <span class="config-detail">32d · 2L · 4H · 32px</span>
                 </div>
                 <div class="config-option selected" data-config="small">
                     <span class="config-name">Small π₀</span>
-                    <span class="config-detail">16 dim · 1L · 2H · 32px</span>
+                    <span class="config-detail">64d · 2L · 4H · 64px</span>
                 </div>
             </div>
 
+            <details class="hyperparams-drawer" id="policy-hp-drawer">
+                <summary>Hyperparameters, Data Scope &amp; π₁ Value Expert</summary>
+                <div class="form-grid-2">
+                    <label class="form-field">
+                        <span>Data Scope</span>
+                        <select id="pol-data-scope">
+                            <option value="current">Current Mounted Dataset</option>
+                            <option value="task_all">All Task Iterations (RECAP)</option>
+                            <option value="workspace_all">Entire Workspace</option>
+                        </select>
+                    </label>
+                    <label class="form-field">
+                        <span>Epochs</span>
+                        <input type="number" id="pol-epochs" value="3" min="1" max="200">
+                    </label>
+                    <label class="form-field">
+                        <span>Batch Size</span>
+                        <input type="number" id="pol-batch-size" value="4" min="1" max="256">
+                    </label>
+                    <label class="form-field">
+                        <span>Learning Rate</span>
+                        <input type="number" id="pol-lr" value="0.0001" step="0.00005" min="0.000001">
+                    </label>
+                    <label class="form-field">
+                        <span>Adv Dropout (CFG)</span>
+                        <input type="number" id="pol-adv-dropout" value="0.3" step="0.05" min="0" max="1">
+                    </label>
+                    <label class="form-field">
+                        <span>Optimizer</span>
+                        <select id="pol-optimizer">
+                            <option value="adamw">AdamW</option>
+                            <option value="adam_atan2">AdamAtan2</option>
+                            <option value="adam">Adam</option>
+                        </select>
+                    </label>
+                </div>
+                <label class="checkbox-field">
+                    <input type="checkbox" id="pol-value-expert">
+                    Enable joint π₁ Value/Q Expert (for QGF test-time guidance)
+                </label>
+                <label class="checkbox-field">
+                    <input type="checkbox" id="pol-exclude-inv" checked>
+                    Exclude invalidated episodes
+                </label>
+            </details>
+
             <div id="policy-training-progress-view" class="training-progress-view hidden-element">
-                <div class="training-stats">
+                <div class="training-stats training-stats-3">
                     <div class="stat-item">
                         <span class="stat-label">Epoch</span>
                         <span id="policy-train-epoch" class="stat-val">-</span>
                     </div>
                     <div class="stat-item">
-                        <span class="stat-label">Loss</span>
+                        <span class="stat-label">Train Loss</span>
                         <span id="policy-train-loss" class="stat-val">-</span>
+                    </div>
+                    <div class="stat-item">
+                        <span class="stat-label">Val Loss</span>
+                        <span id="policy-train-val-loss" class="stat-val">-</span>
                     </div>
                 </div>
                 <div id="policy-train-sparkline" class="loss-sparkline"></div>
@@ -501,33 +779,275 @@
             </div>
 
             <div class="modal-actions">
+                <button id="btn-policy-stop-train" class="btn-danger hidden-element">Stop</button>
                 <button id="btn-policy-cancel-train" class="btn-secondary">Close</button>
                 <button id="btn-policy-start-train" class="btn-primary">Start Finetuning</button>
             </div>
         </div>
     </div>
 
+    <!-- New / Configure Task Modal -->
+    <div id="task-modal" class="modal hidden-element" role="dialog" aria-modal="true" aria-labelledby="task-modal-title">
+        <div class="modal-content">
+            <div class="modal-header">
+                <div>
+                    <h3 id="task-modal-title">Create RECAP Task</h3>
+                    <p class="modal-subtitle">Define your own robotics or control task in recap_config.json.</p>
+                </div>
+                <button class="modal-close-btn" data-close-modal="task-modal" aria-label="Close">×</button>
+            </div>
+            <div class="form-stack">
+                <label class="form-field">
+                    <span>Task ID (slug)</span>
+                    <input type="text" id="new-task-name" placeholder="e.g. pick_red_mug">
+                </label>
+                <label class="form-field">
+                    <span>Language Instruction</span>
+                    <input type="text" id="new-task-instruction" placeholder="e.g. pick up the red mug and place on saucer">
+                </label>
+                <div class="form-grid-2">
+                    <label class="form-field">
+                        <span>Environment</span>
+                        <select id="new-task-env"></select>
+                    </label>
+                    <label class="form-field">
+                        <span>Reward Mode</span>
+                        <select id="new-task-reward-mode">
+                            <option value="sparse_time">Sparse Time-to-Goal (π₀.₆)</option>
+                            <option value="native_dense">Native Dense Env Rewards</option>
+                        </select>
+                    </label>
+                    <label class="form-field">
+                        <span>Max Episode Steps</span>
+                        <input type="number" id="new-task-max-len" value="64" min="4" max="5000">
+                    </label>
+                    <label class="form-field">
+                        <span>Failure Penalty</span>
+                        <input type="number" id="new-task-penalty" value="-10" step="1">
+                    </label>
+                    <label class="form-field">
+                        <span>Advantage Mode</span>
+                        <select id="new-task-adv-mode">
+                            <option value="nstep">N-Step Lookahead</option>
+                            <option value="gae">GAE</option>
+                            <option value="mc">Monte Carlo</option>
+                        </select>
+                    </label>
+                    <label class="form-field">
+                        <span>Lookahead N</span>
+                        <input type="number" id="new-task-lookahead" value="50" min="-1" max="1000">
+                    </label>
+                </div>
+            </div>
+            <div class="modal-actions">
+                <button class="btn-secondary" data-close-modal="task-modal">Cancel</button>
+                <button id="btn-save-task" class="btn-primary">Create Task</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Collect Closed-Loop Rollouts Modal -->
+    <div id="collect-modal" class="modal hidden-element" role="dialog" aria-modal="true" aria-labelledby="collect-modal-title">
+        <div class="modal-content">
+            <div class="modal-header">
+                <div>
+                    <h3 id="collect-modal-title">Collect Policy Rollouts</h3>
+                    <p id="collect-modal-subtitle" class="modal-subtitle">Run closed-loop episodes and save synchronized multi-view videos + sidecars.</p>
+                </div>
+                <button class="modal-close-btn" data-close-modal="collect-modal" aria-label="Close">×</button>
+            </div>
+            <div class="form-stack">
+                <div class="form-grid-2">
+                    <label class="form-field">
+                        <span>Environment</span>
+                        <select id="collect-env-select"></select>
+                    </label>
+                    <label class="form-field">
+                        <span>Policy Source</span>
+                        <select id="collect-policy-mode">
+                            <option value="auto">Auto (Trained Checkpoint → Heuristic)</option>
+                            <option value="checkpoint">Trained Checkpoint</option>
+                            <option value="heuristic">Heuristic Demonstrator</option>
+                            <option value="random">Random Policy</option>
+                        </select>
+                    </label>
+                    <label class="form-field">
+                        <span>Episodes</span>
+                        <input type="number" id="collect-num-episodes" value="4" min="1" max="50">
+                    </label>
+                    <label class="form-field">
+                        <span>Max Steps</span>
+                        <input type="number" id="collect-max-steps" value="48" min="4" max="2000">
+                    </label>
+                    <label class="form-field">
+                        <span>Advantage Quantile (q)</span>
+                        <input type="number" id="collect-quantile" value="0.9" step="0.05" min="0" max="1">
+                    </label>
+                    <label class="form-field">
+                        <span>CFG Scale / QGF Scale</span>
+                        <div style="display:flex; gap:6px;">
+                            <input type="number" id="collect-cond-scale" value="1.0" step="0.1" min="0" title="CFG Scale">
+                            <input type="number" id="collect-qgf-scale" value="0.0" step="0.05" min="0" title="QGF Scale">
+                        </div>
+                    </label>
+                </div>
+                <label class="checkbox-field">
+                    <input type="checkbox" id="collect-auto-label">
+                    Auto-label episode outcomes from environment success signal
+                </label>
+            </div>
+            <div class="modal-actions">
+                <button class="btn-secondary" data-close-modal="collect-modal">Cancel</button>
+                <button id="btn-run-collect" class="btn-primary">Run Rollouts</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Mount / Import Dataset Modal -->
+    <div id="dataset-modal" class="modal hidden-element" role="dialog" aria-modal="true" aria-labelledby="dataset-modal-title">
+        <div class="modal-content">
+            <div class="modal-header">
+                <div>
+                    <h3 id="dataset-modal-title">Mount or Import Dataset</h3>
+                    <p class="modal-subtitle">Auto-detects Multi-View Videos + NPZ, memmap ReplayBuffer, HDF5, and LeRobot.</p>
+                </div>
+                <button class="modal-close-btn" data-close-modal="dataset-modal" aria-label="Close">×</button>
+            </div>
+            <div class="form-stack">
+                <label class="form-field">
+                    <span>Local Dataset Directory or HDF5 File Path</span>
+                    <input type="text" id="dataset-path-input" placeholder="/path/to/videos_or_replay_buffer_or_lerobot">
+                </label>
+                <div id="dataset-import-options" class="form-grid-2 hidden-element">
+                    <label class="form-field">
+                        <span>Import Target</span>
+                        <select id="dataset-import-target">
+                            <option value="pretrained_data">pretrained_data (Generalist)</option>
+                            <option value="iteration">Task Iteration Batch</option>
+                        </select>
+                    </label>
+                    <label class="form-field">
+                        <span>Target Task</span>
+                        <select id="dataset-import-task"></select>
+                    </label>
+                </div>
+            </div>
+            <div class="modal-actions">
+                <button class="btn-secondary" data-close-modal="dataset-modal">Cancel</button>
+                <button id="btn-import-to-ws" class="btn-secondary hidden-element">Import into Workspace</button>
+                <button id="btn-mount-path" class="btn-primary">Mount Directly</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- RECAP Iteration Dashboard & Export Hub Modal -->
+    <div id="dashboard-modal" class="modal hidden-element" role="dialog" aria-modal="true" aria-labelledby="dashboard-modal-title">
+        <div class="modal-content modal-content-lg">
+            <div class="modal-header">
+                <div>
+                    <h3 id="dashboard-modal-title">RECAP Iteration Progress &amp; Export Hub</h3>
+                    <p class="modal-subtitle">Track policy improvement across SFT → RECAP iterations and export to PiZeroSix.</p>
+                </div>
+                <button class="modal-close-btn" data-close-modal="dashboard-modal" aria-label="Close">×</button>
+            </div>
+
+            <div class="dashboard-toolbar">
+                <label class="form-field" style="flex:1;">
+                    <span>Task</span>
+                    <select id="dashboard-task-select"></select>
+                </label>
+                <button id="dashboard-refresh-btn" class="btn-action" style="align-self:flex-end;">Refresh</button>
+            </div>
+
+            <div class="dashboard-charts-grid">
+                <div class="dashboard-chart-card">
+                    <div class="inspector-card-title">Success Rate by Iteration</div>
+                    <div id="dashboard-sr-chart" class="dashboard-svg-wrap"></div>
+                </div>
+                <div class="dashboard-chart-card">
+                    <div class="inspector-card-title">Mean Return by Iteration</div>
+                    <div id="dashboard-return-chart" class="dashboard-svg-wrap"></div>
+                </div>
+            </div>
+
+            <div class="dashboard-table-wrap">
+                <table class="dashboard-table" id="dashboard-iter-table">
+                    <thead>
+                        <tr>
+                            <th>Iteration</th>
+                            <th>Episodes</th>
+                            <th>Labelled</th>
+                            <th>Success</th>
+                            <th>Critic Loss</th>
+                            <th>Policy Loss</th>
+                        </tr>
+                    </thead>
+                    <tbody></tbody>
+                </table>
+            </div>
+
+            <div class="dashboard-export-card">
+                <div class="inspector-card-title">Export PiZeroSix-Compatible ReplayBuffer</div>
+                <div class="dashboard-export-row">
+                    <input type="text" id="export-rb-path" value="exported_pizero_buffer" placeholder="Output directory path">
+                    <button id="btn-export-rb" class="btn-primary">Export Buffer</button>
+                </div>
+                <pre id="export-python-snippet" class="code-snippet">from memmap_replay_buffer import ReplayBuffer
+from pi_zero_pytorch import PiZero, PiZeroSix
+
+buf = ReplayBuffer.from_folder("exported_pizero_buffer")</pre>
+            </div>
+
+            <div class="modal-actions">
+                <button class="btn-secondary" data-close-modal="dashboard-modal">Close</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Command Palette (⌘K) -->
+    <div id="cmd-modal" class="modal cmd-modal hidden-element" role="dialog" aria-modal="true" aria-label="Command Palette">
+        <div class="cmd-dialog">
+            <div class="cmd-search-bar">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <circle cx="11" cy="11" r="8"></circle>
+                    <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+                </svg>
+                <input type="text" id="cmd-input" class="cmd-input" placeholder="Search commands or jump to an episode…" autocomplete="off" spellcheck="false">
+                <kbd>ESC</kbd>
+            </div>
+            <div id="cmd-list" class="cmd-list" role="listbox"></div>
+        </div>
+    </div>
+
     <!-- Keyboard Shortcuts Modal -->
     <div id="shortcuts-modal" class="modal hidden-element" role="dialog" aria-modal="true" aria-labelledby="shortcuts-modal-title">
-        <div class="modal-content modal-content-sm">
+        <div class="modal-content modal-content-md">
             <div class="modal-header">
                 <div>
                     <h3 id="shortcuts-modal-title">Keyboard Shortcuts</h3>
-                    <p class="modal-subtitle">Navigate and label trajectories without touching the mouse.</p>
+                    <p class="modal-subtitle">High-throughput trajectory labelling without leaving the keyboard.</p>
                 </div>
                 <button class="modal-close-btn" data-close-modal="shortcuts-modal" aria-label="Close">×</button>
             </div>
-            <div class="shortcuts-grid">
-                <div class="shortcut-row"><span>Play / Pause</span><kbd>Space</kbd></div>
-                <div class="shortcut-row"><span>Previous / Next Frame</span><span><kbd>←</kbd> <kbd>→</kbd></span></div>
-                <div class="shortcut-row"><span>Jump ±10 Frames</span><span><kbd>Shift</kbd> + <kbd>←</kbd>/<kbd>→</kbd></span></div>
-                <div class="shortcut-row"><span>First / Last Frame</span><span><kbd>Home</kbd> <kbd>End</kbd></span></div>
-                <div class="shortcut-row"><span>Mark Success at Frame</span><kbd>S</kbd></div>
-                <div class="shortcut-row"><span>Mark Failure at Frame</span><kbd>F</kbd></div>
-                <div class="shortcut-row"><span>Mark Expert Intervention</span><kbd>I</kbd></div>
-                <div class="shortcut-row"><span>Reset Episode Labels</span><kbd>R</kbd></div>
-                <div class="shortcut-row"><span>Next / Previous Episode</span><span><kbd>J</kbd> <kbd>K</kbd></span></div>
-                <div class="shortcut-row"><span>Toggle Shortcuts Help</span><kbd>?</kbd></div>
+            <div class="shortcuts-columns">
+                <div class="shortcuts-group">
+                    <div class="shortcuts-group-title">Playback &amp; Scrubbing</div>
+                    <div class="shortcut-row"><span>Play / Pause</span><kbd>Space</kbd></div>
+                    <div class="shortcut-row"><span>Prev / Next Frame</span><span><kbd>←</kbd> <kbd>→</kbd></span></div>
+                    <div class="shortcut-row"><span>Jump ±10 Frames</span><span><kbd>Shift</kbd> + <kbd>←</kbd>/<kbd>→</kbd></span></div>
+                    <div class="shortcut-row"><span>First / Last Frame</span><span><kbd>Home</kbd> <kbd>End</kbd></span></div>
+                    <div class="shortcut-row"><span>Next / Prev Episode</span><span><kbd>J</kbd> <kbd>K</kbd></span></div>
+                    <div class="shortcut-row"><span>Next Unlabelled</span><kbd>N</kbd></div>
+                </div>
+                <div class="shortcuts-group">
+                    <div class="shortcuts-group-title">Labelling &amp; Studio</div>
+                    <div class="shortcut-row"><span>Mark Success / Fail</span><span><kbd>S</kbd> <kbd>F</kbd></span></div>
+                    <div class="shortcut-row"><span>Expert Segment [ .. ]</span><span><kbd>[</kbd> <kbd>]</kbd></span></div>
+                    <div class="shortcut-row"><span>Expert Prefix (0..T)</span><kbd>I</kbd></div>
+                    <div class="shortcut-row"><span>Undo / Redo</span><span><kbd>Z</kbd> <kbd>⇧Z</kbd></span></div>
+                    <div class="shortcut-row"><span>Reset Episode Labels</span><kbd>R</kbd></div>
+                    <div class="shortcut-row"><span>Command Palette</span><span><kbd>⌘</kbd><kbd>K</kbd></span></div>
+                </div>
             </div>
             <div class="modal-actions">
                 <button class="btn-secondary" data-close-modal="shortcuts-modal">Done</button>

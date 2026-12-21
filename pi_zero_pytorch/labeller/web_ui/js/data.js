@@ -29,8 +29,14 @@ export function markRecapLoading() {
 
 export async function fetchSystemInfo() {
     try {
-        const info = await apiFetch('/api/system/info');
+        const [info, envRes] = await Promise.all([
+            apiFetch('/api/system/info'),
+            apiFetch('/api/envs').catch(() => ({ envs: [] })),
+        ]);
         state.systemInfo = info;
+        state.envs = envRes.envs || [];
+        state.canUndo = Boolean(info.can_undo);
+        state.canRedo = Boolean(info.can_redo);
         if (info.active_value_network && !state.activeValueNetwork) {
             state.activeValueNetwork = info.active_value_network;
         }
@@ -45,29 +51,39 @@ export async function fetchSystemInfo() {
 
 export async function fetchData() {
     try {
-        const [videos, labels, tasksData, vpData] = await Promise.all([
+        const [videos, labels, tasksData, vpData, info] = await Promise.all([
             apiFetch('/api/videos'),
             apiFetch('/api/labels'),
             apiFetch('/api/tasks'),
             apiFetch('/api/viewpoints'),
+            apiFetch('/api/system/info').catch(() => null),
         ]);
         state.videos = videos;
         state.labels = labels;
         state.tasks = tasksData.tasks || tasksData;
         state.viewpointNames = vpData.viewpoints || {};
+        if (info) {
+            state.systemInfo = info;
+            state.canUndo = Boolean(info.can_undo);
+            state.canRedo = Boolean(info.can_redo);
+        }
 
         renderList();
         renderTasks();
         updateUIVisibility();
 
         if (state.videos.length > 0 && !state.activeVideo) {
-            playVideo(state.videos[0]);
+            const hashMatch = window.location.hash.match(/ep=([^&]+)/);
+            const hashName = hashMatch ? decodeURIComponent(hashMatch[1]) : null;
+            const preferred = hashName
+                ? state.videos.find(v => v.filename === hashName)
+                : null;
+            playVideo(preferred || state.videos[0]);
         }
     } catch (error) {
         console.error('Failed to fetch data:', error);
     }
 
-    // Retry briefly in standalone mode while initial ReplayBuffer builds
     const isRecap = Boolean(state.recapState && state.recapState.enabled);
     if (!isRecap && state.videos.length === 0) {
         setTimeout(fetchData, 1500);
@@ -96,7 +112,7 @@ export function checkConversionStatus() {
                 const percent = status.total > 0 ? (status.progress / status.total) * 100 : 12;
                 loadingProgress.style.width = `${percent}%`;
                 loadingStatus.textContent = status.total > 0
-                    ? `Converting videos… (${status.progress}/${status.total})`
+                    ? `Loading trajectories… (${status.progress}/${status.total})`
                     : 'Scanning trajectories…';
                 loadingDetail.textContent = status.current_video || 'Preparing ReplayBuffer…';
             } else {

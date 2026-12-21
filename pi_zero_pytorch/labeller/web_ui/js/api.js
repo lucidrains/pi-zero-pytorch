@@ -34,9 +34,18 @@ export function showToast(message, type = 'info', durationMs = 4200) {
     closeBtn.onclick = dismiss;
 
     toast.append(icon, text, closeBtn);
+
+    // Cap visible toast stack to 4 notifications
+    while (toastContainer.children.length >= 4) {
+        toastContainer.firstElementChild?.remove();
+    }
     toastContainer.appendChild(toast);
 
-    setTimeout(dismiss, durationMs);
+    let timer = setTimeout(dismiss, durationMs);
+    toast.addEventListener('mouseenter', () => clearTimeout(timer));
+    toast.addEventListener('mouseleave', () => {
+        timer = setTimeout(dismiss, 1800);
+    });
 }
 
 export function showError(message) {
@@ -52,7 +61,11 @@ export function showInfo(message) {
 }
 
 export async function apiFetch(url, options = {}, btn = null) {
-    if (btn) btn.classList.add('loading');
+    const prevDisabled = btn ? btn.disabled : false;
+    if (btn) {
+        btn.classList.add('loading');
+        btn.disabled = true;
+    }
     try {
         const response = await fetch(url, options);
         if (!response.ok) {
@@ -62,11 +75,17 @@ export async function apiFetch(url, options = {}, btn = null) {
         }
         return await response.json();
     } catch (error) {
+        if (error && error.name === 'AbortError') {
+            throw error;
+        }
         console.error(`API Error (${url}):`, error);
         showError(error.message);
         throw error;
     } finally {
-        if (btn) btn.classList.remove('loading');
+        if (btn) {
+            btn.classList.remove('loading');
+            btn.disabled = prevDisabled;
+        }
     }
 }
 

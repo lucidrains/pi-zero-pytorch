@@ -84,6 +84,21 @@ memories = epo.gather_experience_from_env(mock_env, steps = 10)
 epo.learn_agent(memories, batch_size = 2)
 ```
 
+### RECAP Simulator
+
+![RECAP Simulator](./assets/recap_studio_flow.webp)
+
+*([full mp4](./assets/recap_studio_flow.mp4))*
+
+An interactive RECAP simulator and trajectory labeller built on `PiZeroSix` (currently a starting point that can be developed further for real robot datasets and fine-tuning).
+
+```bash
+$ recap init ./my_project --task reach_target --env reacher2d --seed-demos 4
+$ recap serve --workspace ./my_project
+```
+
+Or attach it directly to an existing `PiZeroSix` instance with `pi_zero_six.serve_labeller(env = my_env)`.
+
 ### Contributing
 
 At the project root, run

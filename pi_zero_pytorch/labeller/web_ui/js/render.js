@@ -1,9 +1,11 @@
 import { state, activeLabel } from './state.js';
-import { renderCharts, positionTooltip, hideGlobalTooltip } from './charts.js';
+import { renderCharts, rerenderVisibleCharts, positionTooltip, hideGlobalTooltip } from './charts.js';
 import { repaintCarousel } from './carousel.js';
 import { playVideo, jumpToFrame } from './player.js';
 import { assignTask } from './labelling.js';
 import { renderRecapSidebar } from './recap.js';
+import { applyTheme, writePref } from './prefs.js';
+import { escapeHtml, formatNum } from './utils.js';
 
 const videoList = document.getElementById('video-list');
 const taskList = document.getElementById('task-list');
@@ -18,11 +20,22 @@ const episodeWorkspace = document.getElementById('episode-workspace');
 const noTrajMsg = document.getElementById('no-trajectories-msg');
 const emptyStateDesc = document.getElementById('empty-state-desc');
 const emptyRecapSteps = document.getElementById('empty-recap-steps');
+const railTabs = document.getElementById('rail-tabs');
+const railEpisodesCount = document.getElementById('rail-episodes-count');
+const recapSidebar = document.getElementById('recap-sidebar');
 const rolloutsSidebar = document.getElementById('rollouts-sidebar');
+const episodesPaneTitle = document.getElementById('episodes-pane-title');
+const telemetryTabs = document.getElementById('telemetry-tabs');
+const telemetryPaneSignals = document.getElementById('telemetry-pane-signals');
+const telemetryPaneProprio = document.getElementById('telemetry-pane-proprio');
 const inspectorSidebar = document.getElementById('inspector-sidebar');
+const inspectorTabs = document.getElementById('inspector-tabs');
+const inspectorPaneSignals = document.getElementById('inspector-pane-signals');
+const inspectorPaneActions = document.getElementById('inspector-pane-actions');
 const toggleInspectorBtn = document.getElementById('toggle-inspector-btn');
 const modeBadge = document.getElementById('mode-badge');
 const deviceBadge = document.getElementById('device-badge');
+const schemaBadge = document.getElementById('schema-badge');
 const activeNetPill = document.getElementById('active-net-pill');
 const rolloutProgressLabel = document.getElementById('rollout-progress-label');
 const rolloutProgressFill = document.getElementById('rollout-progress-fill');
@@ -30,24 +43,130 @@ const rolloutProgressFill = document.getElementById('rollout-progress-fill');
 const quickSuccessBtn = document.getElementById('quick-success-btn');
 const quickFailBtn = document.getElementById('quick-fail-btn');
 const quickInterveneBtn = document.getElementById('quick-intervene-btn');
+const clearInterveneBtn = document.getElementById('clear-intervene-btn');
+const undoBtn = document.getElementById('undo-btn');
+const redoBtn = document.getElementById('redo-btn');
+const liveStatusPill = document.getElementById('live-status-pill');
+const liveStatusText = document.getElementById('live-status-text');
+const advHistSection = document.getElementById('adv-histogram-section');
+const advHistChart = document.getElementById('adv-histogram-chart');
+const advHistMeta = document.getElementById('adv-histogram-meta');
 
 let timelineDragging = false;
 
+export function updateLiveStatusPill() {
+    if (!liveStatusPill) return;
+    const job = state.activeJob;
+    if (job && job.status === 'running') {
+        liveStatusPill.className = 'live-status-pill busy';
+        if (liveStatusText) liveStatusText.textContent = job.label || 'Working…';
+        liveStatusPill.title = `Server job running: ${job.label || job.op}`;
+    } else if (state.wsConnected) {
+        liveStatusPill.className = 'live-status-pill connected';
+        if (liveStatusText) liveStatusText.textContent = '';
+        liveStatusPill.title = 'Live connection to RECAP Studio server';
+    } else {
+        liveStatusPill.className = 'live-status-pill reconnecting';
+        if (liveStatusText) liveStatusText.textContent = '';
+        liveStatusPill.title = 'Reconnecting to server…';
+    }
+}
+
+function updateLeftRailPanes() {
+    const isRecap = Boolean(state.recapState && state.recapState.enabled);
+
+    if (railTabs) {
+        railTabs.classList.toggle('hidden-element', !isRecap);
+        railTabs.querySelectorAll('.rail-tab').forEach(btn => {
+            btn.classList.toggle('active', btn.dataset.railTab === state.leftRailTab);
+        });
+    }
+
+    if (!isRecap) {
+        if (recapSidebar) recapSidebar.style.display = 'none';
+        if (rolloutsSidebar) rolloutsSidebar.style.display = 'flex';
+        if (episodesPaneTitle) episodesPaneTitle.textContent = 'Episodes';
+        return;
+    }
+
+    if (episodesPaneTitle) episodesPaneTitle.textContent = 'Labelled';
+    const showPipeline = state.leftRailTab !== 'episodes';
+    if (recapSidebar) recapSidebar.style.display = showPipeline ? 'flex' : 'none';
+    if (rolloutsSidebar) rolloutsSidebar.style.display = showPipeline ? 'none' : 'flex';
+}
+
+export function setLeftRailTab(tab) {
+    state.leftRailTab = tab === 'episodes' ? 'episodes' : 'pipeline';
+    updateLeftRailPanes();
+}
+
+export function setTelemetryTab(tab) {
+    state.telemetryTab = tab === 'proprio' ? 'proprio' : 'signals';
+    if (telemetryTabs) {
+        telemetryTabs.querySelectorAll('.mini-tab').forEach(btn => {
+            btn.classList.toggle('active', btn.dataset.telemetryTab === state.telemetryTab);
+        });
+    }
+    const showProprio = state.telemetryTab === 'proprio';
+    if (telemetryPaneSignals) telemetryPaneSignals.classList.toggle('hidden-element', showProprio);
+    if (telemetryPaneProprio) telemetryPaneProprio.classList.toggle('hidden-element', !showProprio);
+
+    requestAnimationFrame(() => rerenderVisibleCharts());
+}
+
+export function setInspectorTab(tab) {
+    state.inspectorTab = tab === 'actions' ? 'actions' : 'signals';
+    if (inspectorTabs) {
+        inspectorTabs.querySelectorAll('.rail-tab').forEach(btn => {
+            btn.classList.toggle('active', btn.dataset.inspectorTab === state.inspectorTab);
+        });
+    }
+    const showActions = state.inspectorTab === 'actions';
+    if (inspectorPaneSignals) inspectorPaneSignals.classList.toggle('hidden-element', showActions);
+    if (inspectorPaneActions) inspectorPaneActions.classList.toggle('hidden-element', !showActions);
+}
+
 export function updateSystemBadges() {
     const isRecap = Boolean(state.recapState && state.recapState.enabled);
+    const hasLivePiZeroSix = Boolean(state.systemInfo && state.systemInfo.attached_pizero_six);
+    const hasAttachedEnv = Boolean(state.systemInfo && state.systemInfo.has_attached_env);
     if (modeBadge) {
-        modeBadge.textContent = isRecap ? 'RECAP' : 'Standalone';
-        modeBadge.className = isRecap ? 'pill pill-recap' : 'pill pill-neutral';
+        if (hasLivePiZeroSix) {
+            modeBadge.textContent = hasAttachedEnv ? 'PiZeroSix · Live Env' : 'PiZeroSix';
+            modeBadge.className = 'pill pill-recap';
+            modeBadge.title = 'Connected directly to live PiZeroSix RECAP engine';
+        } else {
+            modeBadge.textContent = isRecap ? 'RECAP · PiZeroSix' : 'Standalone';
+            modeBadge.className = isRecap ? 'pill pill-recap' : 'pill pill-neutral';
+            modeBadge.title = isRecap ? 'Workspace powered by PiZeroSix' : 'Standalone trajectory labelling mode';
+        }
     }
     if (deviceBadge && state.systemInfo && state.systemInfo.device) {
         deviceBadge.textContent = state.systemInfo.device.toUpperCase();
         deviceBadge.classList.remove('hidden-element');
+    }
+    if (schemaBadge && state.systemInfo && state.systemInfo.schema && state.videos.length > 0) {
+        const sc = state.systemInfo.schema;
+        const parts = [`${sc.num_views}v`, `${sc.action_dim}D act`];
+        if (sc.proprio_dim > 0) parts.push(`${sc.proprio_dim}D state`);
+        schemaBadge.textContent = parts.join(' · ');
+        schemaBadge.title = `Format: ${sc.source_format} · Horizon: ${sc.action_horizon} · Resolution: ${sc.image_width}×${sc.image_height}`;
+        schemaBadge.classList.remove('hidden-element');
+    } else if (schemaBadge) {
+        schemaBadge.classList.add('hidden-element');
     }
     if (activeNetPill) {
         const netName = state.activeValueNetwork || (state.systemInfo && state.systemInfo.active_value_network) || 'default';
         activeNetPill.textContent = netName.length > 18 ? `${netName.slice(0, 16)}…` : netName;
         activeNetPill.title = `Active Value Network: ${netName}`;
     }
+    if (undoBtn) {
+        undoBtn.disabled = !state.canUndo;
+    }
+    if (redoBtn) {
+        redoBtn.disabled = !state.canRedo;
+    }
+    updateLiveStatusPill();
 }
 
 export function updateRolloutProgress() {
@@ -59,6 +178,9 @@ export function updateRolloutProgress() {
 
     if (rolloutProgressLabel) {
         rolloutProgressLabel.textContent = `${labelled} / ${total}`;
+    }
+    if (railEpisodesCount) {
+        railEpisodesCount.textContent = String(total);
     }
     if (rolloutProgressFill) {
         rolloutProgressFill.style.width = total > 0 ? `${(labelled / total) * 100}%` : '0%';
@@ -83,6 +205,7 @@ export function updatePipelineButtons() {
     const valueBtn = document.getElementById('calc-value-btn');
     const advBtn = document.getElementById('calc-advantage-btn');
     const quantilesBtn = document.getElementById('calc-quantiles-btn');
+    const runAllBtn = document.getElementById('run-all-pipeline-btn');
     const invalidateBtn = document.getElementById('invalidate-btn');
 
     if (returnsBtn) {
@@ -91,17 +214,20 @@ export function updatePipelineButtons() {
     }
     if (valueBtn) {
         valueBtn.disabled = !(hasActive && hasValueNet);
-        valueBtn.title = hasValueNet ? 'Estimate Frame Values with Value Network' : 'Train or load a Value Network first';
+        valueBtn.title = hasValueNet ? 'Estimate Frame Values & Uncertainty' : 'Train or load a Value Network first';
     }
     if (advBtn) {
         advBtn.disabled = !(hasActive && hasValues);
-        advBtn.title = hasValues ? 'Calculate GAE Advantages' : 'Calculate Value first';
+        advBtn.title = hasValues ? 'Calculate Advantages (N-Step / GAE / MC)' : 'Calculate Value first';
     }
     if (quantilesBtn) {
         quantilesBtn.disabled = !(hasActive && anyAdvsOrExpert);
         quantilesBtn.title = anyAdvsOrExpert
-            ? 'Compute Continuous Advantage Quantiles across Buffer'
+            ? 'Compute Per-Task Continuous Advantage Quantiles'
             : 'Calculate Advantage or mark Expert Intervention first';
+    }
+    if (runAllBtn) {
+        runAllBtn.disabled = !(state.videos.length > 0 && hasValueNet);
     }
     if (invalidateBtn) {
         invalidateBtn.disabled = !(hasActive && hasAdvs);
@@ -140,30 +266,24 @@ export function updateUIVisibility() {
         el.classList.toggle('hidden-element', !(hasVideos || isRecap));
     });
 
-    // Disable dataset-dependent actions when no trajectories are mounted
     ['train-value-btn', 'export-btn', 'sidebar-train-btn'].forEach(id => {
         const btn = document.getElementById(id);
         if (btn) btn.disabled = !hasVideos;
     });
 
-    // Show Rollouts sidebar whenever data is loaded (or in standalone mode)
-    if (rolloutsSidebar) {
-        rolloutsSidebar.style.display = (hasVideos || !isRecap) ? 'flex' : 'none';
-    }
+    updateLeftRailPanes();
 
-    // Show unified Inspector panel whenever videos are loaded and user has not collapsed it
     if (inspectorSidebar) {
         const showInspector = hasVideos && state.inspectorOpen;
         inspectorSidebar.style.display = showInspector ? 'flex' : 'none';
     }
 
-    // Keep empty state copy always synchronized with current mode
     if (noTrajMsg) {
         noTrajMsg.style.display = hasVideos ? 'none' : 'flex';
         if (emptyStateDesc) {
             emptyStateDesc.innerHTML = isRecap
-                ? 'Select a dataset folder from the RECAP Workspace sidebar to start labelling trajectories.'
-                : 'Launch with <code>--folder &lt;path&gt;</code> or wait for rollout conversion to complete.';
+                ? 'Select a rollout batch from the <strong>Pipeline</strong> tab, or mount any local dataset directly.'
+                : 'Launch with <code>--folder &lt;path&gt;</code> or click <strong>Mount / Import Dataset</strong> below.';
         }
         if (emptyRecapSteps) {
             emptyRecapSteps.classList.toggle('hidden-element', !isRecap);
@@ -187,8 +307,12 @@ export function updateHeaderStatus(filename) {
     }
 
     const interventionBadge = document.getElementById('intervention-badge');
+    const hasExpert = Boolean(label && label.is_expert_intervention);
     if (interventionBadge) {
-        interventionBadge.style.display = (label && label.is_expert_intervention) ? 'inline-flex' : 'none';
+        interventionBadge.style.display = hasExpert ? 'inline-flex' : 'none';
+    }
+    if (clearInterveneBtn) {
+        clearInterveneBtn.classList.toggle('hidden-element', !hasExpert);
     }
 
     if (invalidatedBadge) {
@@ -232,13 +356,43 @@ export function updateTelemetryReadout(index) {
     const adv = label.advantages ? label.advantages[index] : null;
     const q = label.advantage_quantiles ? label.advantage_quantiles[index] : null;
 
-    if (ret !== null && ret !== undefined) parts.push(`Ret ${ret.toFixed(3)}`);
-    if (val !== null && val !== undefined) parts.push(`Val ${val.toFixed(3)}`);
-    if (adv !== null && adv !== undefined) parts.push(`Adv ${adv >= 0 ? '+' : ''}${adv.toFixed(3)}`);
+    if (ret !== null && ret !== undefined) parts.push(`Ret ${ret.toFixed(2)}`);
+    if (val !== null && val !== undefined) parts.push(`Val ${val.toFixed(2)}`);
+    if (adv !== null && adv !== undefined) parts.push(`Adv ${adv >= 0 ? '+' : ''}${adv.toFixed(2)}`);
     if (q !== null && q !== undefined) parts.push(`Q ${q.toFixed(2)}`);
     if (label.expert_segment && label.expert_segment[index]) parts.push('Expert');
 
-    telemetryReadout.textContent = parts.join('  ·  ');
+    telemetryReadout.textContent = parts.join(' · ');
+}
+
+export function renderAdvantageHistogram(stats) {
+    if (!advHistSection || !advHistChart) return;
+    if (!stats || !stats.histogram || !stats.histogram.counts || stats.histogram.counts.length === 0) {
+        advHistSection.classList.add('hidden-element');
+        return;
+    }
+    advHistSection.classList.remove('hidden-element');
+    if (advHistMeta) {
+        advHistMeta.textContent = `n=${stats.count} · μ=${formatNum(stats.mean)} · σ=${formatNum(stats.std)} · p50=${formatNum(stats.p50)} · p90=${formatNum(stats.p90)}`;
+    }
+
+    const counts = stats.histogram.counts;
+    const edges = stats.histogram.edges;
+    const maxCount = Math.max(1, ...counts);
+    const width = 480;
+    const height = 52;
+    const barW = width / counts.length;
+
+    const bars = counts.map((c, idx) => {
+        const barH = Math.max(1, (c / maxCount) * (height - 8));
+        const x = idx * barW;
+        const y = height - barH;
+        const mid = (edges[idx] + edges[idx + 1]) * 0.5;
+        const fill = mid >= (stats.cutoff ?? 0) ? '#16a34a' : '#94a3b8';
+        return `<rect x="${(x + 1).toFixed(1)}" y="${y.toFixed(1)}" width="${Math.max(1, barW - 2).toFixed(1)}" height="${barH.toFixed(1)}" rx="1.5" fill="${fill}" opacity="0.82"></rect>`;
+    }).join('');
+
+    advHistChart.innerHTML = `<svg viewBox="0 0 ${width} ${height}" width="100%" height="100%" preserveAspectRatio="none">${bars}</svg>`;
 }
 
 export function updateTimelinePlayhead(index, totalFrames) {
@@ -258,14 +412,50 @@ export function updateTimelinePlayhead(index, totalFrames) {
     timelinePlayhead.style.display = 'block';
 }
 
+function matchesFilter(video) {
+    const query = (state.searchQuery || '').trim().toLowerCase();
+    if (query && !video.filename.toLowerCase().includes(query)) return false;
+
+    const lbl = state.labels[video.filename];
+    switch (state.filterMode) {
+        case 'unlabelled':
+            return !lbl || lbl.task_completed === -1;
+        case 'success':
+            return Boolean(lbl && lbl.task_completed === 1);
+        case 'fail':
+            return Boolean(lbl && lbl.task_completed === 0);
+        case 'expert':
+            return Boolean(lbl && lbl.is_expert_intervention);
+        case 'invalid':
+            return Boolean(lbl && lbl.invalidated);
+        default:
+            return true;
+    }
+}
+
 export function renderList() {
     videoList.innerHTML = '';
-    const query = (state.searchQuery || '').trim().toLowerCase();
 
-    const filtered = state.videos.filter(v => !query || v.filename.toLowerCase().includes(query));
+    const filtered = state.videos.filter(matchesFilter);
+
+    filtered.sort((a, b) => {
+        if (state.sortMode === 'unlabelled') {
+            const la = state.labels[a.filename];
+            const lb = state.labels[b.filename];
+            const ua = (!la || la.task_completed === -1) ? 0 : 1;
+            const ub = (!lb || lb.task_completed === -1) ? 0 : 1;
+            if (ua !== ub) return ua - ub;
+        } else if (state.sortMode === 'uncertainty') {
+            const sa = a.uncertainty ?? state.labels[a.filename]?.uncertainty ?? -1;
+            const sb = b.uncertainty ?? state.labels[b.filename]?.uncertainty ?? -1;
+            if (sa !== sb) return sb - sa;
+        }
+        return a.filename.localeCompare(b.filename);
+    });
 
     filtered.forEach(video => {
         const label = state.labels[video.filename];
+        const safeName = escapeHtml(video.filename);
 
         let statusHtml = '<span class="video-status-icon" style="color:var(--text-muted)">○</span>';
         if (label && label.task_completed !== -1) {
@@ -278,6 +468,10 @@ export function renderList() {
         if (video.num_views > 1) {
             chips.push(`<span class="meta-chip">${video.num_views}v</span>`);
         }
+        const unc = label?.uncertainty ?? video.uncertainty;
+        if (typeof unc === 'number' && Number.isFinite(unc)) {
+            chips.push(`<span class="meta-chip meta-chip-amber" title="Value Network Predictive Std (Active Learning)">σ=${unc.toFixed(2)}</span>`);
+        }
         if (label && label.is_expert_intervention) {
             chips.push('<span class="meta-chip meta-chip-violet">★ Expert</span>');
         }
@@ -285,7 +479,8 @@ export function renderList() {
             chips.push('<span class="meta-chip meta-chip-danger">Invalid</span>');
         }
         if (label && label.task_id) {
-            chips.push(`<span class="task-tag" title="${label.task_id}">${label.task_id}</span>`);
+            const safeTask = escapeHtml(label.task_id);
+            chips.push(`<span class="task-tag" title="${safeTask}">${safeTask}</span>`);
         }
 
         const li = document.createElement('li');
@@ -294,7 +489,7 @@ export function renderList() {
         li.innerHTML = `
             <div class="video-item-top">
                 <div class="video-info-container">
-                    <span class="item-name" title="${video.filename}">${video.filename}</span>
+                    <span class="item-name" title="${safeName}">${safeName}</span>
                 </div>
                 ${statusHtml}
             </div>
@@ -319,21 +514,23 @@ export function renderTasks() {
     const isAssignable = Boolean(state.activeVideo);
 
     if (!state.tasks || state.tasks.length === 0) {
-        taskList.innerHTML = '<div class="recap-value-empty">No tasks configured.</div>';
+        taskList.innerHTML = '<div class="recap-value-empty">No tasks configured. Click + New above.</div>';
         return;
     }
 
     state.tasks.forEach(task => {
         const isActive = Boolean(label && label.task_id === task.id);
+        const safeId = escapeHtml(task.id);
+        const safeName = escapeHtml(task.name);
 
         const div = document.createElement('div');
         div.className = `task-item ${isActive ? 'active' : ''} ${isAssignable ? 'assignable' : ''}`;
         div.innerHTML = `
             <div class="task-header">
-                <div class="task-name">${task.name}</div>
+                <div class="task-name">${safeName}</div>
                 <div class="task-value">${task.max_duration}f</div>
             </div>
-            <div class="task-slug" title="${task.id}">${task.id}</div>
+            <div class="task-slug" title="${safeId}">${safeId}${task.env_id ? ` · ${escapeHtml(task.env_id)}` : ''}</div>
             <button type="button" class="btn-assign">${isActive ? 'Assigned ✓' : 'Assign to Episode'}</button>
         `;
         const btn = div.querySelector('.btn-assign');
@@ -360,7 +557,7 @@ function tooltipForTimelineFrame(index, label) {
             lines.push(label.task_completed === 1 ? 'Outcome: Success' : 'Outcome: Failure');
         }
         if (label.expert_segment && label.expert_segment[index]) {
-            lines.push('Expert Segment');
+            lines.push('Expert Segment (q = 1.0)');
         }
     }
     return lines.join('<br>');
@@ -480,10 +677,65 @@ export function initLayoutControls() {
         };
     }
 
+    const filterRow = document.getElementById('rollout-filter-chips');
+    if (filterRow) {
+        filterRow.querySelectorAll('.filter-chip').forEach(chip => {
+            chip.onclick = () => {
+                filterRow.querySelectorAll('.filter-chip').forEach(c => c.classList.remove('active'));
+                chip.classList.add('active');
+                state.filterMode = chip.dataset.filter || 'all';
+                renderList();
+            };
+        });
+    }
+
+    const sortSelect = document.getElementById('rollout-sort-select');
+    if (sortSelect) {
+        sortSelect.onchange = () => {
+            state.sortMode = sortSelect.value || 'name';
+            writePref('sortMode', state.sortMode);
+            renderList();
+        };
+    }
+
+    const themeToggleBtn = document.getElementById('theme-toggle-btn');
+    if (themeToggleBtn) {
+        themeToggleBtn.onclick = () => {
+            applyTheme(state.theme === 'dark' ? 'light' : 'dark', {
+                onThemeChange: () => rerenderVisibleCharts(),
+            });
+        };
+    }
+
+    if (railTabs) {
+        railTabs.querySelectorAll('.rail-tab').forEach(btn => {
+            btn.onclick = () => setLeftRailTab(btn.dataset.railTab);
+        });
+    }
+
+    if (telemetryTabs) {
+        telemetryTabs.querySelectorAll('.mini-tab').forEach(btn => {
+            btn.onclick = () => setTelemetryTab(btn.dataset.telemetryTab);
+        });
+    }
+
+    if (inspectorTabs) {
+        inspectorTabs.querySelectorAll('.rail-tab').forEach(btn => {
+            btn.onclick = () => setInspectorTab(btn.dataset.inspectorTab);
+        });
+    }
+
     if (toggleInspectorBtn) {
         toggleInspectorBtn.onclick = () => {
             state.inspectorOpen = !state.inspectorOpen;
+            writePref('inspectorOpen', state.inspectorOpen);
             updateUIVisibility();
+            requestAnimationFrame(() => {
+                rerenderVisibleCharts();
+                if (state.activeVideo) {
+                    updateTimelinePlayhead(state.currentTimestep, state.activeVideo.frames);
+                }
+            });
         };
     }
 
@@ -493,7 +745,6 @@ export function initLayoutControls() {
         shortcutsBtn.onclick = () => shortcutsModal.classList.toggle('hidden-element');
     }
 
-    // Wire modal close buttons and backdrop clicks across all modals
     document.querySelectorAll('[data-close-modal]').forEach(btn => {
         btn.addEventListener('click', () => {
             const modalId = btn.dataset.closeModal;

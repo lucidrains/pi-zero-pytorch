@@ -2,11 +2,12 @@ import { state } from './state.js';
 import { apiFetch } from './api.js';
 import { jumpToFrame } from './player.js';
 import { labelFrame, labelIntervention } from './labelling.js';
+import { escapeHtml } from './utils.js';
 
 // Virtualized filmstrip carousel: only renders a sliding window of frame cards
 // around the visible center, keeping 1000+ frame trajectories snappy.
 const CAROUSEL_RADIUS = 36;
-const CAROUSEL_CARD_STEP = 158; // 148px card + 10px track gap
+const CAROUSEL_CARD_STEP = 140; // 132px card + 8px track gap
 
 const carouselContainer = document.getElementById('carousel-container');
 const carouselTrack = document.getElementById('carousel-track');
@@ -15,6 +16,7 @@ let carouselFrames = [];
 let carouselWindowStart = 0;
 let scrollRaf = null;
 let fetchSequence = 0;
+let framesAbort = null;
 
 function windowStartFor(index, total) {
     return Math.min(
@@ -54,11 +56,11 @@ function buildFrameCard(frameUrl, index) {
     if (Array.isArray(frameUrl)) {
         framesHtml = '<div class="frame-stack">';
         frameUrl.forEach((vUrl, vIdx) => {
-            const vpName = state.viewpointNames[vIdx] || `View ${vIdx}`;
+            const vpName = escapeHtml(state.viewpointNames[vIdx] || `View ${vIdx}`);
             framesHtml += `
                 <div class="view-container">
                     ${frameUrl.length > 1 ? `<span class="view-caption">${vpName}</span>` : ''}
-                    <img src="${vUrl || ''}" alt="T=${index} ${vpName}" loading="lazy">
+                    <img src="${escapeHtml(vUrl || '')}" alt="T=${index} ${vpName}" loading="lazy">
                 </div>
             `;
         });
@@ -168,19 +170,25 @@ export function clearCarousel() {
 }
 
 export async function fetchFrames(filename) {
+    if (framesAbort) framesAbort.abort();
+    framesAbort = new AbortController();
     const seq = ++fetchSequence;
     carouselFrames = [];
     carouselWindowStart = 0;
     carouselTrack.innerHTML = '<div class="carousel-message"><div class="spinner" style="width:16px;height:16px;border-width:2px;"></div>Extracting preview frames…</div>';
 
     try {
-        const data = await apiFetch(`/api/video/${encodeURIComponent(filename)}/frames`);
+        const data = await apiFetch(
+            `/api/video/${encodeURIComponent(filename)}/frames`,
+            { signal: framesAbort.signal },
+        );
         if (seq !== fetchSequence) return;
         const maxFrames = state.activeVideo && state.activeVideo.filename === filename && state.activeVideo.frames > 0
             ? state.activeVideo.frames
             : data.frames.length;
         renderCarousel((data.frames || []).slice(0, maxFrames));
-    } catch {
+    } catch (err) {
+        if (err && err.name === 'AbortError') return;
         if (seq !== fetchSequence) return;
         carouselTrack.innerHTML = '<div class="carousel-message">Unable to load preview frames</div>';
     }

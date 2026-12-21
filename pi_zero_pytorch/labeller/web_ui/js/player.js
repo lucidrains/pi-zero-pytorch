@@ -12,7 +12,17 @@ import { renderCharts, updateChartPlayheads } from './charts.js';
 import { fetchFrames, scrollToFrame, highlightCarouselFrame } from './carousel.js';
 import { scheduleActionFetch, hideActionEditor } from './actions.js';
 import { fetchProprio } from './proprio.js';
-import { labelFrame, labelIntervention, resetActiveEpisode } from './labelling.js';
+import {
+    labelFrame,
+    labelIntervention,
+    resetActiveEpisode,
+    markSegmentStart,
+    markSegmentEnd,
+    undoLastAction,
+    redoLastAction,
+    selectNextUnlabelled,
+} from './labelling.js';
+import { writePref } from './prefs.js';
 
 const currentFilename = document.getElementById('current-filename');
 const currentFrames = document.getElementById('current-frames');
@@ -21,6 +31,7 @@ const playPauseBtn = document.getElementById('play-pause-btn');
 const iconPlay = document.getElementById('icon-play');
 const iconPause = document.getElementById('icon-pause');
 const playbackRateSelect = document.getElementById('playback-rate');
+const instructionInput = document.getElementById('episode-instruction-input');
 
 let pendingSeekIndex = null;
 
@@ -161,9 +172,12 @@ function buildMultiViewPlayers(video, wrapper) {
         const vPlayer = document.createElement('video');
         if (v === 0) vPlayer.id = 'main-player';
         vPlayer.src = viewUrls[v];
-        vPlayer.controls = true;
+        vPlayer.controls = false;
         vPlayer.muted = true;
         vPlayer.playsInline = true;
+        vPlayer.style.cursor = 'pointer';
+        vPlayer.title = 'Click to play / pause (Space)';
+        vPlayer.onclick = () => togglePlayback();
 
         const label = document.createElement('div');
         label.className = 'player-label';
@@ -206,7 +220,11 @@ function buildMultiViewPlayers(video, wrapper) {
 export function playVideo(video, element = null) {
     state.activeVideo = video;
     state.currentTimestep = 0;
+    state.segmentStart = null;
     pendingSeekIndex = null;
+
+    const segStartLabel = document.getElementById('seg-start-label');
+    if (segStartLabel) segStartLabel.textContent = '';
 
     document.querySelectorAll('.video-item').forEach(el => {
         el.classList.toggle('active', element ? el === element : el.dataset.filename === video.filename);
@@ -222,9 +240,12 @@ export function playVideo(video, element = null) {
         const vPlayer = document.createElement('video');
         vPlayer.id = 'main-player';
         vPlayer.src = (video.view_urls && video.view_urls[0]) || video.url;
-        vPlayer.controls = true;
+        vPlayer.controls = false;
         vPlayer.muted = true;
         vPlayer.playsInline = true;
+        vPlayer.style.cursor = 'pointer';
+        vPlayer.title = 'Click to play / pause (Space)';
+        vPlayer.onclick = () => togglePlayback();
         wrapper.appendChild(vPlayer);
         state.activePlayers = [vPlayer];
         vPlayer.load();
@@ -235,6 +256,17 @@ export function playVideo(video, element = null) {
     currentFilename.textContent = video.filename;
     currentFilename.title = video.filename;
     currentFrames.textContent = `${video.frames} frames`;
+
+    try {
+        window.history.replaceState(null, '', `#ep=${encodeURIComponent(video.filename)}`);
+    } catch {
+        // Ignore history restrictions
+    }
+
+    if (instructionInput) {
+        const lbl = state.labels[video.filename];
+        instructionInput.value = (lbl && lbl.instruction) || video.instruction || '';
+    }
 
     updateHeaderStatus(video.filename);
     updateUIVisibility();
@@ -268,6 +300,7 @@ export function initPlayerControls() {
     if (playbackRateSelect) {
         playbackRateSelect.onchange = () => {
             const rate = parseFloat(playbackRateSelect.value) || 1;
+            writePref('playbackRate', String(rate));
             state.activePlayers.forEach(p => { p.playbackRate = rate; });
         };
     }
@@ -286,7 +319,21 @@ export function initPlayerControls() {
             return;
         }
 
-        if (inField || e.metaKey || e.ctrlKey || e.altKey) return;
+        if (inField) return;
+
+        // Cmd/Ctrl+Z and Cmd/Ctrl+Shift+Z work globally when no modal is open
+        if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === 'z') {
+            if (document.querySelector('.modal:not(.hidden-element)')) return;
+            e.preventDefault();
+            if (e.shiftKey) {
+                redoLastAction();
+            } else {
+                undoLastAction();
+            }
+            return;
+        }
+
+        if (e.metaKey || e.ctrlKey || e.altKey) return;
 
         if (e.key === '?') {
             e.preventDefault();
@@ -294,13 +341,13 @@ export function initPlayerControls() {
             return;
         }
 
-        // Ignore shortcuts while a modal is open
         if (document.querySelector('.modal:not(.hidden-element)')) return;
         if (!state.activeVideo) return;
 
         switch (e.key) {
             case ' ':
                 e.preventDefault();
+                if (target && target.tagName === 'BUTTON') target.blur();
                 togglePlayback();
                 break;
             case 'ArrowLeft':
@@ -327,9 +374,21 @@ export function initPlayerControls() {
             case 'F':
                 labelFrame(state.activeVideo.filename, state.currentTimestep, false);
                 break;
+            case '[':
+                markSegmentStart();
+                break;
+            case ']':
+                markSegmentEnd();
+                break;
             case 'i':
             case 'I':
                 labelIntervention(state.activeVideo.filename, state.currentTimestep);
+                break;
+            case 'z':
+                undoLastAction();
+                break;
+            case 'Z':
+                redoLastAction();
                 break;
             case 'r':
             case 'R':
@@ -342,6 +401,10 @@ export function initPlayerControls() {
             case 'k':
             case 'K':
                 selectAdjacentVideo(-1);
+                break;
+            case 'n':
+            case 'N':
+                selectNextUnlabelled();
                 break;
         }
     });

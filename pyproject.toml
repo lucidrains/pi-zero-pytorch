@@ -1,6 +1,6 @@
 [project]
 name = "pi-zero-pytorch"
-version = "0.6.4"
+version = "0.6.6"
 description = "π0 in Pytorch"
 authors = [
     { name = "Phil Wang", email = "lucidrains@gmail.com" }
@@ -97,6 +97,7 @@ managed = true
 dev-dependencies = []
 
 [project.scripts]
+recap = "pi_zero_pytorch.recap.cli:cli"
 env_rollout_labeller = "pi_zero_pytorch.labeller.main:main"
 trajectory_labeller = "pi_zero_pytorch.labeller.main:main"
 
@@ -105,7 +106,10 @@ allow-direct-references = true
 
 [tool.hatch.build.targets.wheel]
 packages = ["pi_zero_pytorch"]
-artifacts = ["pi_zero_pytorch/*.json"]
+artifacts = [
+    "pi_zero_pytorch/*.json",
+    "pi_zero_pytorch/labeller/web_ui/**/*",
+]
 
 [tool.hatch.build.targets.sdist]
 include = [

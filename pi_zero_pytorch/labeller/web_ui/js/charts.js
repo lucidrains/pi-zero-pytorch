@@ -69,6 +69,23 @@ function syncGuides(frameIdx) {
     });
 }
 
+function themeVar(name, fallback) {
+    const val = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+    return val || fallback;
+}
+
+function updateLiveReadout(entry, frameIdx) {
+    if (!entry.liveValueEl) return;
+    const clamped = Math.max(0, Math.min(frameIdx, entry.numFrames - 1));
+    const pt = entry.points[clamped];
+    if (pt) {
+        const sign = (entry.type === 'advantage' && pt.value > 0) ? '+' : '';
+        entry.liveValueEl.textContent = `${sign}${pt.value.toFixed(3)}`;
+    } else {
+        entry.liveValueEl.textContent = '—';
+    }
+}
+
 export function updateChartPlayheads(frameIdx) {
     chartRegistry.forEach(entry => {
         if (!entry.playhead || !entry.container.classList.contains('active')) return;
@@ -76,6 +93,7 @@ export function updateChartPlayheads(frameIdx) {
         const x = PLOT_LEFT + ((clamped + 0.5) / entry.numFrames) * entry.plotWidth;
         entry.playhead.setAttribute('x1', x);
         entry.playhead.setAttribute('x2', x);
+        updateLiveReadout(entry, clamped);
     });
 }
 
@@ -134,7 +152,8 @@ export function renderChart(container, data, title, type, totalLength) {
 
     container.classList.add('active');
     container.style.display = 'block';
-    container.innerHTML = `<div class="chart-title">${title}</div>`;
+    container.innerHTML = `<div class="chart-title">${title}</div><div class="chart-live-value"></div>`;
+    const liveValueEl = container.querySelector('.chart-live-value');
 
     let min = Math.min(...validData);
     let max = Math.max(...validData);
@@ -199,6 +218,16 @@ export function renderChart(container, data, title, type, totalLength) {
     minTick.textContent = formatTick(min, range);
     svg.appendChild(minTick);
 
+    // Subtle midpoint horizontal gridline for scannability
+    const midY = PLOT_TOP + plotHeight * 0.5;
+    svg.appendChild(svgEl('line', {
+        class: 'chart-mid-grid',
+        x1: PLOT_LEFT,
+        y1: midY,
+        x2: width - PLOT_RIGHT,
+        y2: midY,
+    }));
+
     // Zero reference line when 0 is within range
     if (min < 0 && max > 0) {
         const zeroY = yFor(0);
@@ -224,7 +253,12 @@ export function renderChart(container, data, title, type, totalLength) {
     });
     if (currentSegment.length > 0) segments.push(currentSegment);
 
-    const color = type === 'value' ? '#2563eb' : type === 'advantage' ? '#dc2626' : '#0d9488';
+    const color = type === 'value'
+        ? themeVar('--blue', '#2563eb')
+        : type === 'advantage'
+            ? themeVar('--red', '#dc2626')
+            : themeVar('--teal', '#0d9488');
+    const pointStroke = themeVar('--surface', '#ffffff');
     const baselineY = height - PLOT_BOTTOM;
 
     segments.forEach(seg => {
@@ -252,7 +286,7 @@ export function renderChart(container, data, title, type, totalLength) {
                     cy: p.y.toFixed(2),
                     r: seg.length <= 45 ? 2.1 : 1.7,
                     fill: color,
-                    stroke: '#ffffff',
+                    stroke: pointStroke,
                     'stroke-width': 0.75,
                 }));
             }
@@ -263,7 +297,7 @@ export function renderChart(container, data, title, type, totalLength) {
                 cy: seg[0].y.toFixed(2),
                 r: 3,
                 fill: color,
-                stroke: '#ffffff',
+                stroke: pointStroke,
                 'stroke-width': 1,
             }));
         }
@@ -297,14 +331,14 @@ export function renderChart(container, data, title, type, totalLength) {
         cy: PLOT_TOP,
         r: 3.5,
         fill: color,
-        stroke: '#ffffff',
+        stroke: pointStroke,
         'stroke-width': 1.5,
     });
     svg.appendChild(hoverDot);
 
     container.appendChild(svg);
 
-    chartRegistry.set(type, {
+    const entry = {
         container,
         data,
         title,
@@ -316,7 +350,10 @@ export function renderChart(container, data, title, type, totalLength) {
         guide,
         playhead,
         hoverDot,
-    });
+        liveValueEl,
+    };
+    chartRegistry.set(type, entry);
+    updateLiveReadout(entry, state.currentTimestep);
 
     const frameAtEvent = (e) => {
         const rect = svg.getBoundingClientRect();
@@ -381,6 +418,15 @@ export function renderCharts(filename) {
     renderChart(advantageChartContainer, info.advantages, 'Advantage', 'advantage', state.activeVideo.frames);
 }
 
+export function rerenderVisibleCharts() {
+    const entries = Array.from(chartRegistry.values());
+    entries.forEach(entry => {
+        if (entry.container && entry.container.clientWidth > 0) {
+            renderChart(entry.container, entry.data, entry.title, entry.type, entry.totalLength);
+        }
+    });
+}
+
 // Automatically re-render all visible charts when panel width changes
 let resizeTimer = null;
 export function initChartResizeObserver() {
@@ -389,10 +435,7 @@ export function initChartResizeObserver() {
     const observer = new ResizeObserver(() => {
         clearTimeout(resizeTimer);
         resizeTimer = setTimeout(() => {
-            const entries = Array.from(chartRegistry.values());
-            entries.forEach(entry => {
-                renderChart(entry.container, entry.data, entry.title, entry.type, entry.totalLength);
-            });
+            rerenderVisibleCharts();
         }, 60);
     });
     observer.observe(panel);
