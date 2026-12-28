@@ -847,6 +847,45 @@ def test_pi_zero_six(
 
     pi_zero_six.train_policy_network(joined_dataset, num_train_steps = 2)
 
+def test_invalidate_by_value_threshold_with_task_id(tmp_path):
+    from pi_zero_pytorch import PiZeroSix
+
+    model = π0(
+        dim = 16,
+        depth = 1,
+        dim_head = 8,
+        heads = 2,
+        dim_action_input = 6,
+        dim_joint_state = 12,
+        num_tokens = 100,
+        advantage_cond = True
+    )
+
+    pi_zero_six = PiZeroSix(model, cpu = True)
+
+    experience = ReplayBuffer(
+        tmp_path / 'experience',
+        max_episodes = 3,
+        max_timesteps = 2,
+        fields = dict(value = 'float', invalidated = 'bool'),
+        meta_fields = dict(task_id = 'int')
+    )
+
+    for task_id in (0, 1, 2):
+        with experience.one_episode(task_id = torch.tensor(task_id)):
+            for value in (-0.9, -0.1):
+                experience.store(value = value, invalidated = False)
+
+    # only the low value timestep of the selected task should be invalidated
+
+    for task_id in (0, 1, 2):
+        pi_zero_six.invalidate_by_value_threshold_(experience, -0.5, task_id = task_id)
+
+        expected = torch.zeros((3, 2), dtype = torch.bool)
+        expected[task_id, 0] = True
+
+        assert torch.from_numpy(experience.data['invalidated'][:]).equal(expected)
+
 @param('model_predict_output', ('flow', 'clean'))
 def test_train_time_rtc(model_predict_output):
     from pi_zero_pytorch import π0
