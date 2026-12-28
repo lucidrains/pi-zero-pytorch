@@ -71,6 +71,7 @@ from torch_einops_utils import (
     device_dtype,
     exclusive_cumsum,
     frozen,
+    trainable_parameters,
     pad_right_ndim,
     pad_right_ndim_to,
     pad_at_dim,
@@ -2579,6 +2580,13 @@ class PiZero(Module):
 
         return v_loss, q_loss
 
+    def _vlm_selectors(self):
+        return [
+            *(m for m in (self.vit, self.maybe_to_image_tokens) if exists(m) and exists(next(m.parameters(), None))),
+            self.token_emb, self.final_norm, self.state_to_logits,
+            *(m for attn, state_ff, *_ in self.layers for m in (attn.rmsnorm, attn.to_qkv, attn.to_out, state_ff))
+        ]
+
     def _value_expert_selectors(self):
         return [
             self.v_token, self.q_token,
@@ -4288,48 +4296,8 @@ class PiZeroSix(Module):
         model: PiZero,
         freeze_vlm: bool = False
     ):
-        if not freeze_vlm:
-            yield [p for p in model.parameters() if p.requires_grad]
-            return
-
-        trainable: set[nn.Parameter] = set()
-
-        if model.is_critic:
-            for attr in ('to_critic_value', 'to_joint_state_tokens', 'to_action_tokens', 'to_time_cond', 'to_action_time_fuse', 'final_actions_norm'):
-                mod = getattr(model, attr, None)
-                if isinstance(mod, Module):
-                    trainable.update(mod.parameters())
-            for cond_pair in model.cond_layers:
-                trainable.update(cond_pair.parameters())
-            for attn, _, actions_ff, _, _ in model.layers:
-                for attr in ('to_actions_qkv', 'to_actions_out', 'to_actions_gate'):
-                    mod = getattr(attn, attr, None)
-                    if isinstance(mod, Module):
-                        trainable.update(mod.parameters())
-                trainable.update(actions_ff.parameters())
-        else:
-            trainable.update(model.action_params_for_evolution())
-            for attr in ('to_joint_state_tokens', 'to_time_cond', 'to_action_time_fuse', 'final_actions_norm'):
-                mod = getattr(model, attr, None)
-                if isinstance(mod, Module):
-                    trainable.update(mod.parameters())
-            for cond_pair in model.cond_layers:
-                trainable.update(cond_pair.parameters())
-
-            if model.has_value_expert:
-                for selector in model._value_expert_selectors():
-                    trainable.update(selector.parameters() if isinstance(selector, Module) else (selector,))
-
-        prev_flags = {p: p.requires_grad for p in model.parameters()}
-
-        for p in model.parameters():
-            p.requires_grad = p in trainable
-
-        try:
-            yield [p for p in model.parameters() if p.requires_grad]
-        finally:
-            for p, flag in prev_flags.items():
-                p.requires_grad = flag
+        with frozen(model, *model._vlm_selectors()) if freeze_vlm else nullcontext():
+            yield trainable_parameters(model)
 
     def pretrain(
         self,

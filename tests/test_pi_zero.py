@@ -1674,6 +1674,43 @@ def test_pi1_value_expert_and_qgf(monkeypatch):
     assert not critic.has_value_expert
     assert not critic.can_advantage_cond
 
+    # freeze_vlm freezes the vlm backbone while keeping action, value expert, and critic trainable
+
+    from pi_zero_pytorch import PiZeroSix
+
+    model.zero_grad()
+
+    with PiZeroSix._maybe_freeze_vlm(None, model, freeze_vlm = True) as trainable:
+        assert not model.token_emb.weight.requires_grad
+        assert not model.layers[0][0].to_qkv.weight.requires_grad
+        assert model.v_token.requires_grad and model.actions_to_pred_flow.weight.requires_grad
+        assert model.token_emb.weight not in set(trainable)
+
+        loss, _ = model(images, tokens, joint, actions, returns = torch.tensor([-0.2, -0.8]))
+        loss.backward()
+
+    grads = {name: p.grad for name, p in model.named_parameters()}
+
+    for name in (
+        'v_token', 'q_token', 'to_v.to_pred.weight', 'to_q.to_pred.weight',
+        'to_value_joint_state.weight', 'to_value_actions.weight',
+        'layers.0.0.to_value_qkv.weight', 'actions_to_pred_flow.weight',
+        'action_register_tokens', 'layers.0.0.actions_q_norm.weight'
+    ):
+        assert grads[name] is not None and grads[name].abs().sum() > 0., name
+
+    for name in ('token_emb.weight', 'layers.0.0.to_qkv.weight', 'layers.0.1.proj_in.weight', 'final_norm.weight', 'state_to_logits.weight'):
+        assert grads[name] is None, name
+
+    assert all(p.requires_grad for p in model.parameters())
+
+    with PiZeroSix._maybe_freeze_vlm(None, critic, freeze_vlm = True) as critic_trainable:
+        assert not critic.token_emb.weight.requires_grad
+        assert critic.to_critic_value.to_pred.weight.requires_grad
+        assert critic.to_critic_value.to_pred.weight in set(critic_trainable)
+
+    assert all(p.requires_grad for p in critic.parameters())
+
     # bimodal training and one-line QGF
 
     torch.manual_seed(42)
@@ -1869,37 +1906,3 @@ def test_marked_timestep_keeps_terminal_reward(mark_fn, tmp_path):
 
     expected_reward = -100. if mark_fn == 'set_episode_fail_' else 0.
     assert buffer.data['reward'][0, episode_len - 1] == expected_reward
-
-def test_freeze_vlm_keeps_value_expert_trainable():
-    from pi_zero_pytorch.pi_zero import PiZeroSix
-
-    torch.manual_seed(0)
-
-    model = π0(
-        dim = 32,
-        num_tokens = 64,
-        dim_action_input = 4,
-        dim_joint_state = 4,
-        depth = 1,
-        dim_head = 8,
-        heads = 4,
-        has_value_expert = True
-    ).cpu()
-
-    inputs = (torch.randn(2, 3, 32), torch.randint(0, 64, (2, 6)), torch.randn(2, 4), torch.randn(2, 5, 4))
-
-    with PiZeroSix._maybe_freeze_vlm(None, model, freeze_vlm = True):
-        loss, _ = model(*inputs, returns = torch.tensor([-0.2, -0.8]))
-        loss.backward()
-
-    grads = {name: p.grad for name, p in model.named_parameters()}
-
-    # value expert learns
-
-    for name in ('v_token', 'q_token', 'to_v.to_pred.weight', 'to_q.to_pred.weight', 'to_value_joint_state.weight', 'to_value_actions.weight'):
-        assert grads[name] is not None and grads[name].abs().sum() > 0, name
-
-    # vlm stays frozen
-
-    assert grads['token_emb.weight'] is None
-    assert all(p.requires_grad for p in model.parameters())
