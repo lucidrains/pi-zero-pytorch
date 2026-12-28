@@ -1869,3 +1869,37 @@ def test_marked_timestep_keeps_terminal_reward(mark_fn, tmp_path):
 
     expected_reward = -100. if mark_fn == 'set_episode_fail_' else 0.
     assert buffer.data['reward'][0, episode_len - 1] == expected_reward
+
+def test_freeze_vlm_keeps_value_expert_trainable():
+    from pi_zero_pytorch.pi_zero import PiZeroSix
+
+    torch.manual_seed(0)
+
+    model = π0(
+        dim = 32,
+        num_tokens = 64,
+        dim_action_input = 4,
+        dim_joint_state = 4,
+        depth = 1,
+        dim_head = 8,
+        heads = 4,
+        has_value_expert = True
+    ).cpu()
+
+    inputs = (torch.randn(2, 3, 32), torch.randint(0, 64, (2, 6)), torch.randn(2, 4), torch.randn(2, 5, 4))
+
+    with PiZeroSix._maybe_freeze_vlm(None, model, freeze_vlm = True):
+        loss, _ = model(*inputs, returns = torch.tensor([-0.2, -0.8]))
+        loss.backward()
+
+    grads = {name: p.grad for name, p in model.named_parameters()}
+
+    # value expert learns
+
+    for name in ('v_token', 'q_token', 'to_v.to_pred.weight', 'to_q.to_pred.weight', 'to_value_joint_state.weight', 'to_value_actions.weight'):
+        assert grads[name] is not None and grads[name].abs().sum() > 0, name
+
+    # vlm stays frozen
+
+    assert grads['token_emb.weight'] is None
+    assert all(p.requires_grad for p in model.parameters())

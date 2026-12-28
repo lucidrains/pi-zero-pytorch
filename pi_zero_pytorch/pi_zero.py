@@ -4309,12 +4309,16 @@ class PiZeroSix(Module):
                 trainable.update(actions_ff.parameters())
         else:
             trainable.update(model.action_params_for_evolution())
-            for attr in ('to_joint_state_tokens', 'to_time_cond', 'to_action_time_fuse', 'final_actions_norm', 'to_value_expert', 'to_value_expert_tokens'):
+            for attr in ('to_joint_state_tokens', 'to_time_cond', 'to_action_time_fuse', 'final_actions_norm'):
                 mod = getattr(model, attr, None)
                 if isinstance(mod, Module):
                     trainable.update(mod.parameters())
             for cond_pair in model.cond_layers:
                 trainable.update(cond_pair.parameters())
+
+            if model.has_value_expert:
+                for selector in model._value_expert_selectors():
+                    trainable.update(selector.parameters() if isinstance(selector, Module) else (selector,))
 
         prev_flags = {p: p.requires_grad for p in model.parameters()}
 
