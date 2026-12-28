@@ -5089,7 +5089,8 @@ class PiZeroSix(Module):
         should_invalidate = values <= threshold
 
         if exists(task_id):
-            should_invalidate = should_invalidate & experiences.data['task_id'] == task_id
+            is_task = experiences.meta_data['task_id'] == task_id
+            should_invalidate = should_invalidate & rearrange(is_task, 'e -> e 1')
 
         experiences.data['invalidated'][:] = should_invalidate
 
