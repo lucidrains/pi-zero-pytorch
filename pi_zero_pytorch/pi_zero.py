@@ -2390,6 +2390,11 @@ class PiZero(Module):
         best_indices = candidate_nll.argmin(dim = -1, keepdim = True)
         return candidate_loss.gather(-1, best_indices).mean()
 
+    @property
+    def critic_loss_fn(self):
+        layer = self.to_critic_value
+        return layer.hl_gauss_loss if isinstance(layer, HLGaussLayer) else layer.loss_fn
+
     @move_input_tensors_to_device
     def forward_for_critic_loss(
         self,
@@ -2402,7 +2407,7 @@ class PiZero(Module):
         assert self.is_critic
 
         eps = clip_eps
-        loss_fn = self.to_critic_value.loss_fn
+        loss_fn = self.critic_loss_fn
 
         forward_kwargs = dict(
             times = torch.ones_like(old_values)
@@ -4771,7 +4776,7 @@ class PiZeroSix(Module):
 
         model = self.agent.critic
         model.train()
-        critic_loss_fn = self.unwrapped_critic.to_critic_value.loss_fn
+        critic_loss_fn = self.unwrapped_critic.critic_loss_fn
         grad_accum_steps = max(1, int(grad_accum_steps))
 
         loss_history = []
