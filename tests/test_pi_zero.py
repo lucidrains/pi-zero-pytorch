@@ -1360,52 +1360,68 @@ def test_attend_grad_mask():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason = 'triton requires cuda')
-def test_triton_flash_attn_grad_mask():
+@param('dtype', (torch.float32, torch.float16, torch.bfloat16))
+@param('dim', (8, 24, 64))
+@param('q_offset', (0, 6))
+def test_triton_flash_attn_grad_mask(dtype, dim, q_offset):
     pytest.importorskip('triton')
 
     torch.manual_seed(0)
 
-    batch, heads, seq_len, dim, prefix_len = 2, 3, 10, 16, 6
+    batch, heads, kv_len, prefix_len = 2, 3, 18, 10
+    q_len = kv_len - q_offset
     scale = dim ** -0.5
 
-    mask = torch.ones(batch, seq_len, dtype = torch.bool, device = 'cuda')
+    mask = torch.ones(batch, kv_len, dtype = torch.bool, device = 'cuda')
     mask[1, -1] = False
-    dense_mask = create_pizero_dense_attn_mask(seq_len, prefix_len, mask, device = 'cuda')
+    ar_mask = torch.zeros(batch, kv_len, dtype = torch.int, device = 'cuda')
+    ar_mask[:, prefix_len] = 1
 
-    row_stop = torch.zeros(seq_len, dtype = torch.bool, device = 'cuda')
-    row_stop[prefix_len:] = True
+    dense_mask = create_pizero_dense_attn_mask(
+        kv_len, prefix_len, mask,
+        ar_mask = ar_mask,
+        prefix_bidirectional_length = 3,
+        discretized_action_length = 2,
+        q_offset = q_offset,
+        device = 'cuda'
+    )
 
-    col_stop = torch.zeros(seq_len, dtype = torch.bool, device = 'cuda')
-    col_stop[:prefix_len] = True
-
+    row_stop = torch.arange(q_offset, kv_len, device = 'cuda') >= prefix_len
+    col_stop = torch.arange(kv_len, device = 'cuda') < prefix_len
     grad_mask = StopGradMask(rows = row_stop, cols = col_stop)
-    q, k, v = (torch.randn(batch, heads, seq_len, dim, device = 'cuda') for _ in range(3))
+    grad_mask_q = StopGradMask(rows = ~row_stop, cols = ~col_stop)
 
-    def grads(use_triton):
+    q = torch.randn(batch, heads, q_len, dim, device = 'cuda', dtype = dtype)
+    k = torch.randn(batch, heads, kv_len, dim, device = 'cuda', dtype = dtype)
+    v = torch.randn(batch, heads, kv_len, dim, device = 'cuda', dtype = dtype)
+    do = torch.randn_like(q)
+
+    def grads(use_triton, gmq = None):
         q_, k_, v_ = (t.detach().clone().requires_grad_() for t in (q, k, v))
         out = attend(
             q_, k_, v_,
             scale = scale,
             mask = dense_mask,
+            grad_mask_q = gmq,
             grad_mask_k = grad_mask,
             grad_mask_v = grad_mask,
             use_triton = use_triton
         )
-        out[:, :, prefix_len:].square().sum().backward()
+        out.backward(do)
         return out, q_.grad, k_.grad, v_.grad
 
-    torch_out, torch_q, torch_k, torch_v = grads(False)
-    triton_out, triton_q, triton_k, triton_v = grads(True)
-    auto_out, auto_q, auto_k, auto_v = grads(None)
+    tol = {torch.float32: 1e-4, torch.float16: 1e-2, torch.bfloat16: 5e-2}[dtype]
 
-    for actual, expected in (
-        (triton_out, torch_out), (triton_q, torch_q), (triton_k, torch_k), (triton_v, torch_v),
-        (auto_out, torch_out), (auto_q, torch_q), (auto_k, torch_k), (auto_v, torch_v)
-    ):
-        assert torch.allclose(actual, expected, atol = 1e-4, rtol = 1e-4)
+    for gmq in (None, grad_mask_q):
+        torch_out, torch_q, torch_k, torch_v = grads(False, gmq)
+        triton_out, triton_q, triton_k, triton_v = grads(True, gmq)
+        auto_out, auto_q, auto_k, auto_v = grads(None, gmq)
 
-    assert triton_k[:, :, :prefix_len].abs().max() == 0
-    assert triton_v[:, :, :prefix_len].abs().max() == 0
+        for actual, expected in (
+            (triton_out, torch_out), (triton_q, torch_q), (triton_k, torch_k), (triton_v, torch_v),
+            (auto_out, torch_out), (auto_q, torch_q), (auto_k, torch_k), (auto_v, torch_v)
+        ):
+            assert torch.allclose(actual.float(), expected.float(), atol = tol, rtol = tol)
 
 
 def test_value_expert_attn_mask():
