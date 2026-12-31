@@ -5176,7 +5176,7 @@ class PiZeroSix(Module):
                 values = values,
                 masks = ~terminated,
                 gamma = gamma,
-                lam = 1. if (has_lookahead or mode == 'mc') else lam,
+                lam = 1. if (has_lookahead or mode in ('mc', 'pretrain')) else lam,
                 use_accelerated = use_accelerated
             )
 

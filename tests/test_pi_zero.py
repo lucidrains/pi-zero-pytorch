@@ -1945,3 +1945,42 @@ def test_marked_timestep_keeps_terminal_reward(mark_fn, tmp_path):
 
     expected_reward = -100. if mark_fn == 'set_episode_fail_' else 0.
     assert buffer.data['reward'][0, episode_len - 1] == expected_reward
+
+def test_pretrain_uses_full_episode_returns(tmp_path):
+    from types import SimpleNamespace
+    from pi_zero_pytorch.pi_zero import PiZeroSix
+
+    episode_len = 200
+
+    buffer = ReplayBuffer(
+        str(tmp_path / 'buffer'),
+        max_episodes = 2,
+        max_timesteps = episode_len,
+        fields = dict(reward = 'float', value = 'float', returns = 'float', advantages = 'float'),
+        overwrite = True
+    )
+
+    # same episode, one ends in success and the other in failure
+
+    rewards = torch.full((2, episode_len), -1. / episode_len)
+    rewards[:, -1] = torch.tensor([0., -1.])
+
+    values = -torch.rand(2, episode_len)
+
+    for episode_rewards, episode_values in zip(rewards, values):
+        with buffer.one_episode():
+            for reward, value in zip(episode_rewards, episode_values):
+                buffer.store(reward = reward, value = value)
+
+    recap = SimpleNamespace(config = None)
+    PiZeroSix.calculate_return_or_advantages_(recap, buffer, type = 'returns_and_advantages', mode = 'pretrain')
+
+    # returns are the sum of all rewards until the end, regardless of the predicted values
+
+    expected = rewards.flip(-1).cumsum(dim = -1).flip(-1)
+
+    returns, advantages = (torch.from_numpy(buffer.data[name][:]) for name in ('returns', 'advantages'))
+
+    assert torch.allclose(returns, expected, atol = 1e-4)
+    assert torch.allclose(advantages, expected - values, atol = 1e-4)
+    assert torch.allclose(returns[:, 0], torch.tensor([-0.995, -1.995]), atol = 1e-4)
