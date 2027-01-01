@@ -1961,3 +1961,137 @@ def test_marked_timestep_keeps_terminal_reward(mark_fn, tmp_path):
 
     expected_reward = -100. if mark_fn == 'set_episode_fail_' else 0.
     assert buffer.data['reward'][0, episode_len - 1] == expected_reward
+
+@param('model_predict_output', ('flow', 'clean'))
+@param('detach_action_conc_features', (True, False))
+@param('use_beta_readout', (True, False))
+def test_beta_concentration_readout(
+    model_predict_output,
+    detach_action_conc_features,
+    use_beta_readout,
+    tmp_path
+):
+    from vit_pytorch import ViT
+    from vit_pytorch.extractor import Extractor
+    from pi_zero_pytorch.pi_zero import Agent, EFPO
+    from pi_zero_pytorch.mock import Env
+
+    torch.manual_seed(0)
+
+    vit = Extractor(
+        ViT(
+            image_size = 64,
+            patch_size = 16,
+            num_classes = 100,
+            dim = 32,
+            depth = 1,
+            heads = 2,
+            dim_head = 8,
+            mlp_dim = 16
+        ),
+        return_embeddings_only = True
+    )
+
+    model = π0(
+        dim = 32,
+        vit = vit,
+        vit_dim = 32,
+        depth = 1,
+        dim_head = 8,
+        heads = 2,
+        dim_action_input = 4,
+        dim_joint_state = 8,
+        num_tokens = 128,
+        model_predict_output = model_predict_output,
+        predict_action_concentration = True,
+        action_bounds = (-1., 1.),
+        detach_action_conc_features = detach_action_conc_features
+    ).to(device)
+
+    images = torch.randn(2, 3, 2, 64, 64)
+    commands = torch.randint(0, 128, (2, 16))
+    joint_state = torch.randn(2, 8)
+    actions = torch.rand(2, 6, 4) * 1.8 - 0.9
+
+    # joint flow + beta concentration training
+
+    loss, _ = model(images, commands, joint_state, actions)
+    loss.backward()
+
+    # single-pass beta readout sampling (stochastic and greedy)
+
+    sampled = model.sample_actions(images, commands, joint_state, trajectory_length = 6, use_beta_readout = True)
+    greedy = model.sample_actions(images, commands, joint_state, trajectory_length = 6, use_beta_readout = True, temperature = 0.)
+
+    assert_shape(sampled, 'b na da', b = 2, na = 6, da = 4)
+    assert_shape(greedy, 'b na da', b = 2, na = 6, da = 4)
+    assert ((sampled >= -1.) & (sampled <= 1.)).all()
+    assert ((greedy >= -1.) & (greedy <= 1.)).all()
+
+    # e2e policy optimization (beta readout ppo and fpo(+) coexistence)
+
+    epo = EFPO(
+        Agent(model),
+        cpu = True,
+        replay_buffer_folder = tmp_path / 'efpo_beta_buf',
+        use_beta_readout = use_beta_readout
+    )
+
+    memories = epo.gather_experience_from_env(Env((64, 64), 2, 128, 16, 8), steps = 4, trajectory_length = 6)
+    epo.learn_agent(memories, epochs = 2, batch_size = 2)
+
+@param('model_predict_output', ('flow', 'clean'))
+def test_beta_concentration_recovery(model_predict_output):
+    from mean_conc_beta import Beta as MeanConcBeta
+
+    torch.manual_seed(42)
+
+    beta = MeanConcBeta(bounds = (-1., 1.), unimodal = False)
+
+    def sample_target(joint):
+        mean = 0.25 + 0.50 * torch.sigmoid(torch.stack((joint[:, 0] - 0.5 * joint[:, 1], -0.5 * joint[:, 0] + joint[:, 1]), dim = -1))
+        conc = 3.0 + 18.0 * torch.sigmoid(torch.stack((2. * joint[:, 0], -2. * joint[:, 1]), dim = -1))
+        return beta.from_transformed((mean.unsqueeze(1), conc.unsqueeze(1)), apply_unimodal = False)
+
+    model = π0(
+        dim = 32,
+        depth = 2,
+        dim_head = 16,
+        heads = 2,
+        dim_action_input = 2,
+        dim_joint_state = 2,
+        num_tokens = 16,
+        model_predict_output = model_predict_output,
+        sample_times_fn = torch.rand,
+        lm_loss_weight = 0.,
+        predict_action_concentration = True,
+        action_bounds = (-1., 1.),
+        detach_action_conc_features = True
+    )
+
+    optim = torch.optim.Adam(model.parameters(), lr = 3e-3)
+    images = torch.zeros(128, 1, 32)
+    tokens = torch.ones(128, 2, dtype = torch.long)
+
+    for _ in range(450):
+        joint = torch.randn(128, 2)
+        actions = sample_target(joint).sample()
+
+        loss, _ = model(images, tokens, joint, actions, return_language_loss = False)
+        optim.zero_grad()
+        loss.backward()
+        optim.step()
+
+    model.eval()
+
+    with torch.no_grad():
+        eval_joint = torch.randn(256, 2)
+        target_dist = sample_target(eval_joint)
+        pred_dist = model.action_beta_dist(torch.zeros(256, 1, 32), torch.ones(256, 2, dtype = torch.long), eval_joint, 1)
+
+        pred_std = pred_dist.variance.sqrt()
+        target_std = target_dist.variance.sqrt()
+
+        assert (pred_dist.mean - target_dist.mean).abs().mean() < 0.10
+        assert (pred_std - target_std).abs().mean() < 0.08
+        assert torch.corrcoef(torch.stack((pred_std.flatten(), target_std.flatten())))[0, 1] > 0.75

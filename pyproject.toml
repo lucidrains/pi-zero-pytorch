@@ -1,6 +1,6 @@
 [project]
 name = "pi-zero-pytorch"
-version = "0.6.10"
+version = "0.6.11"
 description = "π0 in Pytorch"
 authors = [
     { name = "Phil Wang", email = "lucidrains@gmail.com" }
@@ -35,12 +35,13 @@ dependencies = [
     "ema-pytorch>=0.7.3",
     "evolutionary-policy-optimization>=0.1.19",
     "hl-gauss-pytorch>=0.1.21",
+    "mean-conc-beta>=0.2.17",
     'memmap-replay-buffer>=0.1.11',
     "pydantic>=2",
     "safetensors",
     "torch>=2.5",
     'torchdiffeq',
-    'torch-einops-utils>=0.2.11',
+    'torch-einops-utils>=0.2.12',
     'transformers',
     'tqdm',
     'vit-pytorch>=1.17.3',

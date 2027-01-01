@@ -29,6 +29,7 @@ from torch import pi, nn, arange, cat, stack, tensor, as_tensor, Tensor, broadca
 from torch.autograd import grad as torch_grad
 from torch.nn import Module, ModuleList
 from torch.distributions.beta import Beta
+from mean_conc_beta import Beta as MeanConcBeta, TransformedBeta
 
 from torch.utils._pytree import tree_map, tree_flatten, tree_unflatten
 
@@ -68,6 +69,7 @@ from torch_einops_utils import (
     maybe,
     cast_tensor,
     clamp,
+    directed_clamp,
     device_dtype,
     exclusive_cumsum,
     frozen,
@@ -1378,7 +1380,13 @@ class PiZero(Module):
         predict_discrete_action_loss_weight = 0.1,
         discrete_action_pad_id = -1,
         xm_candidates = 1,                   # explorative modeling (forward xm) - Gladstone et al. https://arxiv.org/abs/2607.27372
-        xm_antithetic_noise = True
+        xm_antithetic_noise = True,
+        predict_action_concentration = False, # Saied et al. https://arxiv.org/abs/2610.40271 + mean-conc-beta readout
+        action_bounds = (-1., 1.),
+        action_beta_kwargs: dict = dict(),
+        action_conc_loss_weight = 1.,
+        detach_action_conc_features = True,
+        max_action_conc: float | None = 200.,
     ):
         super().__init__()
         dim_time_cond = default(dim_time_cond, dim * 2)
@@ -1566,6 +1574,22 @@ class PiZero(Module):
         if not is_critic:
             self.actions_to_pred_flow = nn.Linear(dim_action, dim_action_input)
             self.loss_fn = nn.MSELoss(reduction = 'none')
+
+        # learned action concentration readout (mean-conc-beta)
+
+        self.predict_action_concentration = predict_action_concentration and not is_critic
+        self.action_conc_loss_weight = action_conc_loss_weight
+        self.detach_action_conc_features = detach_action_conc_features
+        self.max_action_conc = max_action_conc
+        self.actions_to_pred_conc = None
+        self.action_beta = None
+
+        if self.predict_action_concentration:
+            self.action_beta = MeanConcBeta(bounds = action_bounds, **action_beta_kwargs)
+            self.actions_to_pred_conc = MLP(dim_action, dim_action, dim_action_input, activation = nn.SiLU())
+
+            nn.init.normal_(self.actions_to_pred_conc.layers[-1].weight, std = 0.01)
+            nn.init.zeros_(self.actions_to_pred_conc.layers[-1].bias)
 
         # use simple policy optimization
 
@@ -1769,6 +1793,8 @@ class PiZero(Module):
             add_module(actions_ff)
 
         add_module(self.actions_to_pred_flow)
+        if exists(self.actions_to_pred_conc):
+            add_module(self.actions_to_pred_conc)
         return action_params
 
     @property
@@ -1795,6 +1821,7 @@ class PiZero(Module):
             include_online_model = False,
             forward_method_names = (
                 'sample_actions',
+                'action_beta_dist',
             ),
             **ema_kwargs
         )
@@ -1826,6 +1853,7 @@ class PiZero(Module):
         kwargs.update(is_critic = True)
         kwargs.setdefault('has_value_expert', False)
         kwargs.setdefault('advantage_cond', False)
+        kwargs.setdefault('predict_action_concentration', False)
 
         orig_args, orig_kwargs = self._init_args_kwargs
         orig_kwargs = {**orig_kwargs, **kwargs}
@@ -1868,11 +1896,14 @@ class PiZero(Module):
         actions_last_step: Tensor | None = None, # float[b na da]
         noise: Tensor | None = None,             # float[b na da]
         qgf_scale = 0.,                          # test-time QGF (https://arxiv.org/abs/2606.11087)
+        use_beta_readout = False,
+        deterministic = False,
     ):
         assert not self.is_critic
 
         use_qgf = qgf_scale > 0.
         assert not use_qgf or self.has_value_expert, 'qgf requires `has_value_expert = True`'
+        assert not (use_beta_readout and use_qgf), 'qgf is not supported with beta readout sampling'
 
         batch_size = size(token_ids, '[b] ...')
 
@@ -1882,8 +1913,6 @@ class PiZero(Module):
         if exists(critic) and not exists(actions_last_step):
             # default to zeros for first step or if not passed
             actions_last_step = torch.zeros((batch_size, trajectory_length, self.dim_action_input), device = self.device)
-
-        pbar = tqdm.tqdm(desc = 'sampling action trajectory', disable = not show_pbar, total = steps)
 
         # validate frozen actions for real-time action chunking, if any
 
@@ -1903,6 +1932,45 @@ class PiZero(Module):
             frozen_actions_for_inpaint = soft_mask_inpainter.pad_frozen(frozen_actions)
 
             use_rtc_guidance = exists(self.rtc_guidance) and not self.train_time_rtc
+
+        if use_beta_readout:
+            assert not return_original_noise, 'return_original_noise is not supported with beta readout sampling'
+
+            cond_kwargs = dict(
+                latents = latents,
+                reward_tokens = reward_tokens,
+                advantage_quantiles = advantage_quantiles,
+                internal_state_tokens = internal_state_tokens
+            )
+
+            greedy = deterministic or temperature == 0.
+
+            with torch.no_grad():
+                dist = self.action_beta_dist(
+                    images, token_ids, joint_states, trajectory_length,
+                    temperature = 1. if greedy else temperature,
+                    **cond_kwargs
+                )
+                sampled_actions = dist.mean if greedy else dist.sample()
+
+            if inpaint_actions:
+                sampled_actions = soft_mask_inpainter(frozen_actions_for_inpaint, sampled_actions)
+                if not return_frozen_actions_with_sampled:
+                    sampled_actions = sampled_actions[:, frozen_action_input_len:]
+
+            self.train(was_training)
+
+            if not exists(critic):
+                return sampled_actions
+
+            values, _ = critic(
+                images, token_ids, joint_states, actions_last_step,
+                times = torch.ones((batch_size,), device = self.device),
+                **cond_kwargs
+            )
+            return sampled_actions, values
+
+        pbar = tqdm.tqdm(desc = 'sampling action trajectory', disable = not show_pbar, total = steps)
 
         # ode step function
 
@@ -2266,6 +2334,169 @@ class PiZero(Module):
 
         return times, noise, old_pred_flow
 
+    def _policy_surrogate(self, ratio, advantages, clip_eps = 0.2, dual_clip_threshold = 3.):
+        def calc_spo():
+            return ratio * advantages - advantages.abs() * (ratio - 1.).square() / (2 * clip_eps)
+
+        def calc_ppo():
+            surr = torch.min(ratio * advantages, ratio.clamp(1. - clip_eps, 1. + clip_eps) * advantages)
+
+            if exists(dual_clip_threshold):
+                surr = torch.where(advantages < 0., torch.max(surr, dual_clip_threshold * advantages), surr)
+
+            return surr
+
+        if self.use_asymmetric_spo:
+            return torch.where(advantages >= 0., calc_ppo(), calc_spo())
+
+        return calc_spo() if self.use_spo else calc_ppo()
+
+    def _build_action_beta(self, pred_mean: Tensor, raw_conc: Tensor, temperature = 1.) -> TransformedBeta:
+        assert temperature > 0.
+        beta = self.action_beta
+
+        unit_mean = beta.clamp_unit_mean(beta.affine(pred_mean).inv(pred_mean))
+        conc = beta.concentration(raw_conc, indexed = True)
+
+        if exists(self.max_action_conc):
+            conc = directed_clamp(conc, hi = self.max_action_conc)
+
+        return beta.from_transformed((unit_mean, conc / temperature), apply_unimodal = True)
+
+    @move_input_tensors_to_device
+    def action_beta_dist(
+        self,
+        images,
+        token_ids,
+        joint_state,
+        trajectory_length: int,
+        *,
+        temperature = 1.,
+        detach_features = False,
+        return_cached_kv = False,
+        **kwargs
+    ):
+        assert self.predict_action_concentration, '`predict_action_concentration` must be set to True on `PiZero`'
+
+        batch_size = size(token_ids, '[b] ...')
+        given_kv = kwargs.get('cached_state_keys_values')
+        want_kv = return_cached_kv and not self.has_recurrent_memories and not exists(given_kv)
+
+        with torch.no_grad() if detach_features else nullcontext():
+            out = self.forward(
+                images = images,
+                token_ids = token_ids,
+                joint_state = joint_state,
+                actions = joint_state.new_zeros((batch_size, trajectory_length, self.dim_action_input)),
+                times = joint_state.new_zeros((batch_size,)),
+                return_actions_flow = True,
+                return_action_embeds = True,
+                return_state_keys_values = want_kv,
+                **kwargs
+            )
+
+        pred_mean, action_embeds, cached_kv = out if want_kv else (*out, given_kv)
+        dist = self._build_action_beta(pred_mean, self.actions_to_pred_conc(action_embeds), temperature = temperature)
+
+        return (dist, cached_kv) if return_cached_kv else dist
+
+    @move_input_tensors_to_device
+    def forward_for_beta_policy_loss(
+        self,
+        images,
+        commands,
+        joint_state,
+        actions,
+        old_actor: PiZero | None = None,
+        advantages: Tensor | None = None,       # float[b] | float[b na]
+        clip_eps = 0.2,
+        norm_eps = 1e-5,
+        loss_clamp_value = 4.,
+        dual_clip_threshold: float | None = 3.,
+        old_unit_mean: Tensor | None = None,    # float[b na da]
+        old_conc: Tensor | None = None,         # float[b na da]
+        kl_threshold: float | None = 0.05,
+        entropy_coef = 1e-3,
+        awr_flow_weight = 0.1,
+        **kwargs,
+    ):
+        assert self.predict_action_concentration, '`predict_action_concentration` must be set to True on `PiZero`'
+        assert exists(advantages) and (exists(old_actor) or (exists(old_unit_mean) and exists(old_conc)))
+
+        batch_size, trajectory_length, _ = actions.shape
+        beta = self.action_beta
+
+        # old policy distribution
+
+        if exists(old_unit_mean) and exists(old_conc):
+            old_dist = beta.from_transformed((old_unit_mean.detach(), old_conc.detach()), apply_unimodal = False)
+        else:
+            with torch.no_grad():
+                old_actor.eval()
+                old_dist = old_actor.action_beta_dist(images, commands, joint_state, trajectory_length, **kwargs)
+
+        # current policy distribution at t = 0
+
+        use_awr_sync = awr_flow_weight > 0.
+
+        out = self.action_beta_dist(
+            images, commands, joint_state, trajectory_length,
+            return_cached_kv = use_awr_sync,
+            **kwargs
+        )
+        dist, cached_kv = out if use_awr_sync else (out, None)
+
+        # ppo / spo surrogate on exact beta log ratios
+
+        raw_log_ratio = beta.log_prob(dist, actions) - beta.log_prob(old_dist, actions).detach()
+        ratio = directed_clamp(raw_log_ratio, -loss_clamp_value, loss_clamp_value).exp()
+
+        advantages = F.layer_norm(advantages, advantages.shape, eps = norm_eps)
+        if advantages.ndim == 1:
+            advantages = rearrange(advantages, 'b -> b 1')
+
+        policy_loss = self._policy_surrogate(ratio, advantages, clip_eps = clip_eps, dual_clip_threshold = dual_clip_threshold)
+
+        # asymmetric kl trust-region mask
+
+        if exists(kl_threshold):
+            with torch.no_grad():
+                kl = beta.kl(old_dist, dist, sum_action_dim = False).mean(dim = -1)
+                mask_out = ((advantages * raw_log_ratio) > 0.) & (kl > kl_threshold)
+
+            policy_loss = policy_loss.masked_fill(mask_out, 0.)
+
+        loss = -policy_loss
+        if entropy_coef > 0.:
+            loss = loss - entropy_coef * beta.entropy(dist)
+
+        total_loss = loss.mean()
+
+        # optional advantage-weighted flow sync reusing cached vlm kv
+
+        if use_awr_sync:
+            times = self.sample_times_fn((batch_size,), device = actions.device).to(actions.dtype)
+            if self.model_predict_output == 'clean':
+                times = times * (1. - self.max_timesteps ** -1)
+
+            noise = torch.randn_like(actions)
+            pred_flow = self.forward(
+                images = None if exists(cached_kv) else images,
+                token_ids = commands,
+                joint_state = joint_state,
+                actions = noise.lerp(actions, rearrange(times, 'b -> b 1 1')),
+                times = times,
+                cached_state_keys_values = cached_kv,
+                return_actions_flow = True,
+                **kwargs
+            )
+
+            flow_loss = reduce(self.loss_fn(pred_flow, actions - noise), 'b na da -> b na', 'mean')
+            awr_weights = clamp(advantages, -2., 2.).exp().detach().expand_as(flow_loss)
+            total_loss = total_loss + awr_flow_weight * (flow_loss * awr_weights).sum() / awr_weights.sum().clamp(min = 1e-8)
+
+        return total_loss
+
     @move_input_tensors_to_device
     def forward_for_policy_loss(
         self,
@@ -2288,8 +2519,19 @@ class PiZero(Module):
         reflow_weight: float = 0.04,            # refpo - Wang et al. https://arxiv.org/abs/2606.21086
         dual_clip_threshold: float | None = 3., # dual-clip ppo - Ye et al. https://arxiv.org/abs/1912.09729
         xm_temperature: float | None = None,    # explorative modeling - Gladstone et al. https://arxiv.org/abs/2607.27372
+        use_beta_readout = False,
         **kwargs,
     ):
+        if use_beta_readout:
+            return self.forward_for_beta_policy_loss(
+                images, commands, joint_state, actions,
+                old_actor = old_actor, advantages = advantages,
+                clip_eps = clip_eps, norm_eps = norm_eps,
+                loss_clamp_value = loss_clamp_value,
+                dual_clip_threshold = dual_clip_threshold,
+                **kwargs
+            )
+
         assert not self.is_critic
         assert 'return_actions_flow' not in kwargs
         assert exists(advantages) and (exists(old_actor) or exists(old_pred_flow))
@@ -2338,23 +2580,7 @@ class PiZero(Module):
         if advantages.ndim == 1:
             advantages = rearrange(advantages, 'b -> b 1')
 
-        def calc_spo():
-            return ratio * advantages - advantages.abs() * (ratio - 1.).square() / (2 * clip_eps)
-
-        def calc_ppo():
-            surr = torch.min(ratio * advantages, ratio.clamp(1. - clip_eps, 1. + clip_eps) * advantages)
-
-            if exists(dual_clip_threshold):
-                surr = torch.where(advantages < 0., torch.max(surr, dual_clip_threshold * advantages), surr)
-
-            return surr
-
-        if self.use_asymmetric_spo:
-            policy_loss = torch.where(advantages >= 0., calc_ppo(), calc_spo())
-        elif self.use_spo:
-            policy_loss = calc_spo()
-        else:
-            policy_loss = calc_ppo()
+        policy_loss = self._policy_surrogate(ratio, advantages, clip_eps = clip_eps, dual_clip_threshold = dual_clip_threshold)
 
         # flow-dppo - asymmetric velocity kl divergence mask - Ping et al. https://arxiv.org/abs/2606.11025
 
@@ -2807,10 +3033,12 @@ class PiZero(Module):
         gamma: float = 0.99,
         returns: Tensor | None = None,                           # float[b]
         return_actions_flow = False,
+        return_action_embeds = False,
         return_state_keys_values = False,
         cached_state_keys_values: list[tuple[Tensor, Tensor]] | None = None,
         return_language_loss = True,
         return_action_flow_loss = True,
+        return_action_conc_loss: bool | None = None,
         return_value_loss: bool | None = None,
         return_q_loss: bool | None = None,
         return_unreduced_loss = False,
@@ -2829,6 +3057,17 @@ class PiZero(Module):
         return_value_loss = default(return_value_loss, default_value_loss)
         return_q_loss = default(return_q_loss, default_value_loss and exists(actions))
         train_value = return_value_loss or return_q_loss
+
+        default_conc_loss = (
+            self.predict_action_concentration and
+            is_training_flow and
+            not inferencing and
+            exists(actions) and
+            return_action_flow_loss and
+            self.action_conc_loss_weight > 0.
+        )
+        train_action_conc = default(return_action_conc_loss, default_conc_loss)
+        assert not train_action_conc or self.predict_action_concentration, '`predict_action_concentration` must be set to True to compute action concentration loss'
 
         if train_value:
             assert self.has_value_expert, '`has_value_expert` must be set to True to compute value or q loss'
@@ -2896,6 +3135,7 @@ class PiZero(Module):
 
                 skip_action_pass = (
                     not return_action_flow_loss and
+                    not train_action_conc and
                     not exists(task_status) and
                     not (exists(orig_actions) and self.predict_discretized_action_aux_loss) and
                     not record_and_return_memory_tokens and
@@ -3383,7 +3623,7 @@ class PiZero(Module):
 
         # validate loss being returned
 
-        assert return_language_loss or return_action_flow_loss or exists(task_status) or train_value
+        assert return_language_loss or return_action_flow_loss or train_action_conc or exists(task_status) or train_value
 
         # task status cross entropy loss
 
@@ -3406,6 +3646,8 @@ class PiZero(Module):
         pred_actions_flow = model_output_to_flow(model_output)
 
         if return_actions_flow:
+            if return_action_embeds:
+                return (pred_actions_flow, action_embeds, next_state_cached_keys_values) if return_state_keys_values else (pred_actions_flow, action_embeds)
 
             if not return_state_keys_values and not record_and_return_memory_tokens:
                 return pred_actions_flow
@@ -3424,14 +3666,14 @@ class PiZero(Module):
 
         flow_loss = zero
 
+        is_not_invalid_mask = (task_status != self.task_status_is_invalid) if exists(task_status) else None
+        is_not_action_prefix_mask = maybe(torch.logical_not)(action_prefix_mask)
+        flow_loss_mask = and_masks([is_not_invalid_mask, is_not_action_prefix_mask])
+
         if return_action_flow_loss:
             # maybe mask out
             # for 1. the loss for invalid task labels from GR-3 paper for improved language following
             # for 2. the train time rtc
-
-            is_not_invalid_mask = (task_status != self.task_status_is_invalid) if exists(task_status) else None
-            is_not_action_prefix_mask = maybe(torch.logical_not)(action_prefix_mask)
-            flow_loss_mask = and_masks([is_not_invalid_mask, is_not_action_prefix_mask])
 
             def calc_flow_loss(pred, target, loss_mask, dim = slice(1, None)):
                 elementwise = reduce(self.loss_fn(pred, target), 'b ... d -> b ...', 'mean')
@@ -3531,6 +3773,45 @@ class PiZero(Module):
                 total_loss +
                 (v_loss + q_loss) * self.value_loss_weight
             )
+
+        # learned action concentration readout loss at t = 0 (reusing cached vlm kv)
+
+        if train_action_conc:
+            conc_cached_kv = None
+            if not self.has_recurrent_memories:
+                conc_cached_kv = next_state_cached_keys_values
+                if discretized_action_length > 0:
+                    conc_cached_kv = tree_map_tensor(conc_cached_kv, lambda t: t[..., :-discretized_action_length, :])
+
+            trajectory_length = size(orig_actions, 'b [na] d')
+
+            conc_dist = self.action_beta_dist(
+                None if exists(conc_cached_kv) else images,
+                token_ids,
+                joint_state,
+                trajectory_length,
+                detach_features = self.detach_action_conc_features,
+                latents = latents,
+                reward_tokens = reward_tokens,
+                internal_state_tokens = orig_internal_state_tokens,
+                external_states = external_states,
+                past_recurrent_memory_tokens = None if is_tensor_empty(past_recurrent_memory_tokens) else past_recurrent_memory_tokens,
+                task_id = task_id,
+                advantage_quantiles = quantiles,
+                cached_state_keys_values = conc_cached_kv,
+                knowledge_insulate = knowledge_insulate
+            )
+
+            conc_nll = reduce(-self.action_beta.log_prob(conc_dist, orig_actions, sum_action_dim = False), 'b ... d -> b ...', 'mean')
+            action_conc_loss = masked_mean(conc_nll, flow_loss_mask, dim = slice(1, None) if exists(flow_loss_weights) else reduce_loss_dim)
+
+            if exists(flow_loss_weights):
+                action_conc_loss = action_conc_loss * flow_loss_weights
+                if not return_unreduced_loss:
+                    action_conc_loss = masked_mean(action_conc_loss, is_not_invalid_mask)
+
+            loss_breakdown = (*loss_breakdown, action_conc_loss)
+            total_loss = total_loss + action_conc_loss * self.action_conc_loss_weight
 
         # returning
 
@@ -3649,7 +3930,8 @@ class EFPO(Module):
         max_replay_buffer_episodes = 1000,
         max_replay_buffer_steps = 1000,
         action_penalty_thresholds: list[float] | Tensor | None = None,
-        action_penalty_weight = 1e-1
+        action_penalty_weight = 1e-1,
+        use_beta_readout: bool | None = None
     ):
         super().__init__()
         self.accelerate = Accelerator(cpu = cpu, **accelerate_kwargs)
@@ -3695,6 +3977,9 @@ class EFPO(Module):
 
         self.action_penalty_weight = action_penalty_weight
 
+        self.use_beta_readout = default(use_beta_readout, self.unwrapped_actor.predict_action_concentration)
+        assert not self.use_beta_readout or self.unwrapped_actor.predict_action_concentration, '`predict_action_concentration` must be True on actor for beta readout PPO'
+
     @property
     def unwrapped_actor(self):
         return self.accelerate.unwrap_model(self.agent.actor)
@@ -3721,6 +4006,9 @@ class EFPO(Module):
 
         actor = self.unwrapped_actor
         critic = self.unwrapped_critic
+
+        if self.use_beta_readout:
+            sampling_kwargs.setdefault('use_beta_readout', True)
 
         # Use ReplayBuffer for storing experiences
 
@@ -3861,6 +4149,39 @@ class EFPO(Module):
 
         return mc_times, mc_noise, old_pred_flows
 
+    @torch.no_grad()
+    def precompute_old_beta_dists(
+        self,
+        dataset: Dataset,
+        memories: ReplayBuffer,
+        batch_size: int
+    ):
+        num_episodes = memories.num_episodes
+        max_timesteps = int(memories.episode_lens[:num_episodes].max())
+        _, _, trajectory_length, dim_action = memories.data['actions'].shape
+
+        old_unit_means = torch.empty((num_episodes, max_timesteps, trajectory_length, dim_action))
+        old_concs = torch.empty((num_episodes, max_timesteps, trajectory_length, dim_action))
+
+        actor = self.unwrapped_actor
+        was_training = actor.training
+        actor.eval()
+
+        try:
+            for batch in DataLoader(dataset, batch_size = batch_size, shuffle = False):
+                images, commands, joint_state, indices = [batch[k] for k in ('images', 'token_ids', 'joint_state', '_indices')]
+
+                old_dist = actor.action_beta_dist(images, commands, joint_state, trajectory_length)
+                base_beta = old_dist.base_dist
+
+                ep_ids, step_ids = indices.unbind(dim = -1)
+                old_unit_means[ep_ids, step_ids] = base_beta.mean.float().cpu()
+                old_concs[ep_ids, step_ids] = (base_beta.concentration1 + base_beta.concentration0).float().cpu()
+        finally:
+            actor.train(was_training)
+
+        return old_unit_means, old_concs
+
     def learn_agent(
         self,
         memories: ReplayBuffer,
@@ -3869,9 +4190,11 @@ class EFPO(Module):
         batch_size = 16,
         num_monte_carlo = 2,
         antithetic_noise = True,
+        use_beta_readout: bool | None = None,
         **policy_loss_kwargs
     ):
         actor_fpo_loss_fn = self.agent.actor_fpo_loss_fn
+        use_beta = default(use_beta_readout, self.use_beta_readout)
 
         # dataset
 
@@ -3884,13 +4207,14 @@ class EFPO(Module):
             )
         )
 
-        mc_times, mc_noise, old_pred_flows = self.precompute_old_flows(
-            dataset,
-            memories,
-            batch_size = batch_size,
-            num_monte_carlo = num_monte_carlo,
-            antithetic_noise = antithetic_noise
-        )
+        if use_beta:
+            old_unit_means, old_concs = self.precompute_old_beta_dists(dataset, memories, batch_size = batch_size)
+        else:
+            mc_times, mc_noise, old_pred_flows = self.precompute_old_flows(
+                dataset, memories, batch_size = batch_size,
+                num_monte_carlo = num_monte_carlo,
+                antithetic_noise = antithetic_noise
+            )
 
         dataloader = DataLoader(dataset, batch_size = batch_size, shuffle = True)
 
@@ -3907,18 +4231,24 @@ class EFPO(Module):
 
                 # advantages are pre-computed per-episode before training
 
-                actor_loss = self.agent.actor.forward_for_policy_loss(
-                    images,
-                    commands,
-                    joint_state,
-                    actions,
-                    advantages = advantages,
-                    times = mc_times[ep_ids, step_ids],
-                    noise = mc_noise[ep_ids, step_ids],
-                    old_pred_flow = old_pred_flows[ep_ids, step_ids],
-                    fpo_loss_fn = actor_fpo_loss_fn,
-                    **policy_loss_kwargs
-                )
+                if use_beta:
+                    actor_loss = self.agent.actor.forward_for_beta_policy_loss(
+                        images, commands, joint_state, actions,
+                        advantages = advantages,
+                        old_unit_mean = old_unit_means[ep_ids, step_ids],
+                        old_conc = old_concs[ep_ids, step_ids],
+                        **policy_loss_kwargs
+                    )
+                else:
+                    actor_loss = self.agent.actor.forward_for_policy_loss(
+                        images, commands, joint_state, actions,
+                        advantages = advantages,
+                        times = mc_times[ep_ids, step_ids],
+                        noise = mc_noise[ep_ids, step_ids],
+                        old_pred_flow = old_pred_flows[ep_ids, step_ids],
+                        fpo_loss_fn = actor_fpo_loss_fn,
+                        **policy_loss_kwargs
+                    )
 
                 actor_loss.backward()
 

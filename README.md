@@ -431,4 +431,16 @@ That's it
 }
 ```
 
+```bibtex
+@misc{saied2026gaussiandistillationflowpolicies,
+    title   = {Gaussian Distillation of Flow Policies},
+    author  = {Youssef Saied and Ziyad Sheebaelhamd and Claire Vernade and François Fleuret},
+    year    = {2026},
+    eprint  = {2610.40271},
+    archivePrefix = {arXiv},
+    primaryClass = {cs.RO},
+    url     = {https://arxiv.org/abs/2610.40271}
+}
+```
+
 [*dear alice*](https://www.youtube.com/watch?v=z-Ng5ZvrDm4)
