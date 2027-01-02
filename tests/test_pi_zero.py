@@ -847,6 +847,43 @@ def test_pi_zero_six(
 
     pi_zero_six.train_policy_network(joined_dataset, num_train_steps = 2)
 
+@param('mode,lookahead,expected', [
+    ('pretrain', None, [0.25, 0.5, 1.]),  # configured full episode
+    ('finetune', -1, [0.25, 0.5, 1.]),
+    ('mc', None, [0.25, 0.5, 1.]),
+    ('gae', None, [0.0625, 0.25, 1.]),
+    ('finetune', 1, [0., 0., 1.])
+])
+def test_recap_return_horizon(tmp_path, mode, lookahead, expected):
+    from pi_zero_pytorch import PiZeroSix
+
+    model = π0(
+        dim = 16,
+        depth = 1,
+        dim_head = 8,
+        heads = 2,
+        dim_action_input = 6,
+        dim_joint_state = 12,
+        num_tokens = 100,
+        advantage_cond = True
+    )
+    trainer = PiZeroSix(model, cpu = True, workspace_folder = str(tmp_path / 'workspace'))
+    experience = ReplayBuffer(
+        tmp_path / 'experience',
+        max_episodes = 1,
+        max_timesteps = 3,
+        fields = dict(value = 'float', reward = 'float', returns = 'float', advantages = 'float'),
+        meta_fields = dict(task_id = 'int')
+    )
+    with experience.one_episode(task_id = torch.tensor(0)):
+        for reward in (0., 0., 1.):
+            experience.store(value = 0., reward = reward, returns = 0., advantages = 0.)
+
+    trainer.calculate_return_or_advantages_(experience, mode = mode, lookahead = lookahead, gamma = 0.5, lam = 0.5)
+
+    for key in ('returns', 'advantages'):
+        assert experience.data[key][0].tolist() == pytest.approx(expected)
+
 def test_invalidate_by_value_threshold_with_task_id(tmp_path):
     from pi_zero_pytorch import PiZeroSix
 
